@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wecom-ops-bot"
+version = "0.1.0"
+description = "企业微信智能机器人 × Antigravity 只读运维问题定位助手"
+requires-python = ">=3.11"
+dependencies = [
+    "websockets>=13.0",
+    "paramiko>=3.4",
+    "python-docx>=1.1",
+    "python-dotenv>=1.0",
+    "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+antigravity = ["google-antigravity>=0.1.24"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

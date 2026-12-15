@@ -1,0 +1,14 @@
+{
+  "_comment": "可选：组织内部默认预设配置模板。复制为 company_preset.json 放入项目根目录即可自动加载默认值（已被 .gitignore 忽略，不会提交到 Git）。",
+  "env_defaults": {
+    "DEFAULT_SSH_USER": "root",
+    "DEFAULT_SSH_PASSWORD": "",
+    "DEFAULT_SSH_PORT": "22",
+    "KB_MODE": "local",
+    "WEKNORA_KB_URL": "http://10.0.0.15/platform/knowledge-bases/00000000-0000-0000-0000-000000000001",
+    "WEKNORA_TAG_NAME": "",
+    "AGENT_BACKEND": "local_ls",
+    "AGENT_MODEL": "gemini-4-neon-medium"
+  },
+  "modules": []
+}

@@ -1,0 +1,51 @@
+{
+  "modules": [
+    {
+      "name": "alarm-engine",
+      "tags": [
+        "实时告警",
+        "告警规则",
+        "告警延迟",
+        "双机切换"
+      ],
+      "logs": [
+        "/opt/log/alarm-engine.log",
+        "/opt/log/alarm-engine-*.log.gz"
+      ],
+      "version_file": "/opt/app/alarm-engine/VERSION",
+      "debug_apis": [
+        "GET http://127.0.0.1:16880/debug/rules?name=<测点ID>"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "msg-broker"
+      ],
+      "downstream": [
+        "alarm-store"
+      ],
+      "notes": "示例模块配置；如使用组织内部预设，将 company_preset.json 放到项目根目录即可自动覆盖加载。"
+    },
+    {
+      "name": "msg-broker",
+      "tags": [
+        "实时值",
+        "采集链路",
+        "数据转发",
+        "子系统中断"
+      ],
+      "logs": [
+        "/opt/log/msg-broker.log"
+      ],
+      "version_file": "",
+      "debug_apis": [],
+      "biz_apis": [],
+      "upstream": [
+        "south-collector"
+      ],
+      "downstream": [
+        "alarm-engine"
+      ],
+      "notes": "示例消息总线模块。"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+[
+  {
+    "name": "xanole电量仪告警定位",
+    "endpoint": "10.0.0.10:20010",
+    "deploy_mode": "single",
+    "modules": ["xanole"],
+    "problem": "电量仪产生了告警",
+    "expected_keywords": ["xanole", "/opt/log/", "告警"]
+  },
+  {
+    "name": "双机主备切换告警规则异常",
+    "endpoint": "10.0.0.10:9401",
+    "deploy_mode": "dual",
+    "modules": ["xanole"],
+    "device_or_point": "0_2022_2_12_0",
+    "problem": "昨天配置完告警规则之后，没有立马触发告警，反而是今天才告警",
+    "expected_keywords": ["0_2022_2_12_0", "active", "standby"]
+  }
+]

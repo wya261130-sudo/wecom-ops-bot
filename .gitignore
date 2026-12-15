@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.spec
+.env
+ls_runtime.json
+session_context.json
+pending_tasks.json
+runtime_state.json
+logs/
+reports/
+kb_records/
+company_preset.json
+内部人员一键配置说明.md
