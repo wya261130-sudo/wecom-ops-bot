@@ -15,3 +15,6 @@ reports/
 kb_records/
 company_preset.json
 内部人员一键配置说明.md
+data_flows.json
+system_data_flows.md
+edges_all.jsonl

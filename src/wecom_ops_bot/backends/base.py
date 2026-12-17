@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 
+from wecom_ops_bot.data_flow_graph import DataFlowGraph
 from wecom_ops_bot.module_catalog import ModuleCatalog
 from wecom_ops_bot.session_manager import IssueRequest
 from wecom_ops_bot.sop_manager import SOPManager
@@ -115,11 +116,51 @@ def build_troubleshoot_prompt(
             f"{img_lines}\n"
         )
 
+    # 按需加载模块地图与系统有向数据链路（首轮与追问均生效）
+    catalog_section = ""
+    catalog_path = project_root / "module_catalog.json"
+    if catalog_path.exists():
+        matched_catalog = ModuleCatalog(catalog_path).render_prompt_section(
+            req.modules, f"{req.problem} {req.followup_question}".strip()
+        )
+        if matched_catalog:
+            catalog_section = f"\n\n## 优先参考：匹配到的模块日志与接口地图（按业务标签精准加载）\n{matched_catalog}\n"
+
+    data_flow_section = ""
+    data_flow_path = project_root / "data_flows.json"
+    if data_flow_path.exists():
+        matched_flow = DataFlowGraph(data_flow_path).format_prompt_hint(
+            req.modules,
+            f"{req.problem} {req.followup_question}".strip(),
+            deploy_mode=req.deploy_mode,
+        )
+        if matched_flow:
+            data_flow_section = f"\n\n{matched_flow}\n"
+
     if req.followup_question:
         extra_followup = ""
         if req.extra_notes:
             extra_lines = "\n".join(f"- {n}" for n in req.extra_notes)
             extra_followup += f"\n## 用户最初指定的补充参数与约束（请继续严格参考）\n{extra_lines}\n"
+
+        # 累积现场档案与前序完整报告路径：支持 0 SSH 成本直接 read_file 读取全部原始证据
+        archive_files: list[str] = []
+        if req.case_dossier_path:
+            archive_files.append(f"- **本案累积现场档案（含首轮及历次追问完整原文，优先 `read_file`）**：`{req.case_dossier_path}`")
+        for idx_p, dp in enumerate(req.previous_detail_paths[-4:], 1):
+            archive_files.append(f"- **前序第 {idx_p} 份完整详情报告**：`{dp}`")
+        if archive_files:
+            extra_followup += (
+                "\n## 前序完整排查档案（零 SSH 消耗直接读取，严禁重复做初步定位）\n"
+                + "\n".join(archive_files)
+                + "\n- **硬约束**：前序轮次已查清的主机环境、进程状态、模块版本号、配置文件路径、数据库地址/表结构与已排除项均已在上述档案及下方正文中保留；"
+                "**严禁重复执行 `df`/`free`/`ps`/`ls -la /opt`/翻配置找密码等基础初步定位命令**，如需核对前序原始证据请先用 `read_file` 读取上述本地文件，再直接针对本轮追问执行增量只读查询！\n"
+            )
+
+        if len(req.previous_qa_history) > 1:
+            qa_lines = "\n\n".join(req.previous_qa_history[:-1])
+            extra_followup += f"\n## 更早轮次排查脉络（防止多轮追问遗忘首轮发现）\n{qa_lines}\n"
+
         if req.previous_commands:
             cmd_lines = "\n".join(f"- `{c}`" for c in req.previous_commands[-30:])
             extra_followup += (
@@ -136,18 +177,13 @@ def build_troubleshoot_prompt(
             f"## 本次用户的核心追问（请重点解答并用现场只读证据验证）\n"
             f"> {req.followup_question}\n"
             f"{images_section}"
-            f"{extra_followup}\n"
-            f"## 上一轮排查报告摘要（供参考，如用户指出有遗漏请重新核查）\n"
+            f"{extra_followup}"
+            f"{catalog_section}"
+            f"{data_flow_section}\n"
+            f"## 上一轮排查报告正文（已保留至 10000 字，如被截断请用 `read_file` 读上方累积档案）\n"
             f"{req.previous_report}\n\n"
-            f"请直接围绕用户的追问点，通过只读 SSH 查证相关配置变更时间、生效逻辑、历史日志与内存状态，给出有确凿证据的根因回答。"
+            f"请直接基于前序已确认的现场上下文与档案，跳过重复初步定位，聚焦本轮追问点做精准增量只读查证，给出有确凿证据的根因回答。"
         )
-
-    catalog_section = ""
-    catalog_path = project_root / "module_catalog.json"
-    if catalog_path.exists():
-        matched_catalog = ModuleCatalog(catalog_path).render_prompt_section(req.modules, req.problem)
-        if matched_catalog:
-            catalog_section = f"\n\n## 优先参考：匹配到的模块日志与接口地图（按业务标签精准加载）\n{matched_catalog}\n"
 
     sop_section = ""
     sop_path = project_root / "sop_checklist.md"
@@ -184,6 +220,7 @@ def build_troubleshoot_prompt(
         f"{extra_section}"
         f"{preflight_section}"
         f"{catalog_section}"
+        f"{data_flow_section}"
         f"{sop_section}\n\n"
         f"## 参考历史问题处理记录\n{kb_section}\n\n"
         f"请优先严格依据用户指定的全部参数（如方案ID、测点ID、接口名等）、首轮自动体检快照以及模块地图与固定核查清单推进排查，拿到闭环铁证后立即收敛并输出规范排查报告。"

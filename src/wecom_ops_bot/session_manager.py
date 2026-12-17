@@ -100,6 +100,9 @@ class IssueRequest:
     codex_session_id: str = ""
     previous_conv_id: str = ""
     previous_commands: list[str] = field(default_factory=list)
+    previous_detail_paths: list[str] = field(default_factory=list)
+    case_dossier_path: str = ""
+    previous_qa_history: list[str] = field(default_factory=list)
     preflight_snapshot: str = ""
     image_paths: list[str] = field(default_factory=list)
 
@@ -144,6 +147,9 @@ class CompletedContext:
     last_conv_id: str = ""
     last_commands: list[str] = field(default_factory=list)
     last_detail_path: str = ""
+    detail_paths: list[str] = field(default_factory=list)
+    case_dossier_path: str = ""
+    qa_history: list[str] = field(default_factory=list)
     completed_at: float = field(default_factory=time.time)
 
 
@@ -342,6 +348,9 @@ class SessionManager:
                     last_conv_id=str(item.get("last_conv_id", "")),
                     last_commands=list(item.get("last_commands") or []),
                     last_detail_path=str(item.get("last_detail_path", "")),
+                    detail_paths=list(item.get("detail_paths") or []),
+                    case_dossier_path=str(item.get("case_dossier_path", "")),
+                    qa_history=list(item.get("qa_history") or []),
                     completed_at=completed_at,
                 ),
                 updated_at=completed_at,
@@ -364,6 +373,9 @@ class SessionManager:
                 "last_conv_id": ctx.last_conv_id,
                 "last_commands": list(ctx.last_commands),
                 "last_detail_path": ctx.last_detail_path,
+                "detail_paths": list(ctx.detail_paths),
+                "case_dossier_path": ctx.case_dossier_path,
+                "qa_history": list(ctx.qa_history),
                 "last_report": ctx.last_report,
                 "request": {
                     "endpoint": ctx.request.endpoint,
@@ -488,11 +500,59 @@ class SessionManager:
         existing_sid = req.codex_session_id or (state.last_completed.codex_session_id if state.last_completed else "")
         effective_conv_id = last_conv_id or req.previous_conv_id or (state.last_completed.last_conv_id if state.last_completed else "")
         effective_detail_path = last_detail_path or (state.last_completed.last_detail_path if state.last_completed else "")
+
+        # 累积每轮完整详情文件路径（首轮重新开始，追问持续追加）
+        prev_detail_paths = list(req.previous_detail_paths) if prev_round > 0 else []
+        if effective_detail_path and effective_detail_path not in prev_detail_paths:
+            prev_detail_paths.append(effective_detail_path)
+        prev_detail_paths = prev_detail_paths[-10:]
+
+        # 维护本排查主题的累积现场档案（logs/cases/case_*.md），完整保存所有轮次证据不丢失
+        dossier_path = req.case_dossier_path if (prev_round > 0 and req.case_dossier_path) else ""
+        if self.context_file is not None:
+            cases_dir = self.context_file.parent / "logs" / "cases"
+            try:
+                cases_dir.mkdir(parents=True, exist_ok=True)
+                if not dossier_path:
+                    safe_ep = re.sub(r"[^0-9A-Za-z._-]+", "_", req.endpoint or "env")[:32]
+                    ts_tag = time.strftime("%Y%m%d_%H%M%S")
+                    dossier_path = str(cases_dir / f"case_{ts_tag}_{safe_ep}.md")
+                p_dossier = Path(dossier_path)
+                round_label = "首轮排查" if prev_round == 0 else f"第 {prev_round} 轮追问"
+                q_text = req.problem if prev_round == 0 else (req.followup_question or req.problem)
+                section_block = (
+                    f"\n\n---\n\n## {round_label}（{time.strftime('%Y-%m-%d %H:%M:%S')} ｜ 会话 `{effective_conv_id[:8] or 'N/A'}`）\n"
+                    f"- **提问**：{q_text}\n"
+                    f"- **详情文件**：`{effective_detail_path or '无'}`\n\n"
+                    f"{report.strip()}\n"
+                )
+                if not p_dossier.exists():
+                    header_block = (
+                        f"# 排查现场累积档案\n\n"
+                        f"- **环境信息**：`{req.endpoint}`（部署模式：`{req.deploy_mode}`）\n"
+                        f"- **涉及模块**：`{', '.join(req.modules) or '待确认'}`\n"
+                        f"- **原始问题**：{req.problem}\n"
+                    )
+                    p_dossier.write_text(header_block + section_block, encoding="utf-8")
+                else:
+                    with p_dossier.open("a", encoding="utf-8") as fh:
+                        fh.write(section_block)
+            except OSError:
+                pass
+
+        # 累积前序轮次问答脉络，防止多轮追问遗忘第 1 轮结论
+        prev_qa = list(req.previous_qa_history) if prev_round > 0 else []
+        round_tag = "首轮" if prev_round == 0 else f"第{prev_round}轮追问"
+        q_brief = (req.problem if prev_round == 0 else (req.followup_question or req.problem)).replace("\n", " ")[:120]
+        r_brief = report.strip().replace("\r\n", "\n")[:500]
+        prev_qa.append(f"[{round_tag}] 提问：{q_brief}\n核心发现：{r_brief}")
+        prev_qa = prev_qa[-8:]
+
         merged_cmds: list[str] = []
         for cmd in list(req.previous_commands) + list(last_commands or []):
             if cmd and cmd not in merged_cmds:
                 merged_cmds.append(cmd)
-        merged_cmds = merged_cmds[-40:]
+        merged_cmds = merged_cmds[-60:]
         base_req = IssueRequest(
             endpoint=req.endpoint,
             ssh_user=req.ssh_user,
@@ -509,9 +569,12 @@ class SessionManager:
             codex_session_id=existing_sid,
             previous_conv_id=effective_conv_id,
             previous_commands=merged_cmds,
+            previous_detail_paths=prev_detail_paths,
+            case_dossier_path=dossier_path,
+            previous_qa_history=prev_qa,
         )
-        # 控制历史报告上下文大小，避免多轮追问把 Prompt 撑爆
-        trimmed_report = report[:5000] + ("\n...[上轮报告已精简]" if len(report) > 5000 else "")
+        # 提升上轮报告保留上限至 10000 字，避免丢失关键配置/DB/版本证据
+        trimmed_report = report[:10000] + ("\n...[上轮报告后半部分已精简，完整原文请用 read_file 读取累积现场档案]" if len(report) > 10000 else "")
         state.last_completed = CompletedContext(
             request=base_req,
             last_report=trimmed_report,
@@ -520,6 +583,9 @@ class SessionManager:
             last_conv_id=effective_conv_id,
             last_commands=merged_cmds,
             last_detail_path=effective_detail_path,
+            detail_paths=prev_detail_paths,
+            case_dossier_path=dossier_path,
+            qa_history=prev_qa,
             completed_at=time.time(),
         )
         state.draft = IssueRequest()
@@ -622,6 +688,9 @@ class SessionManager:
             last_conv_id=src_ctx.last_conv_id,
             last_commands=list(src_ctx.last_commands),
             last_detail_path=src_ctx.last_detail_path,
+            detail_paths=list(src_ctx.detail_paths),
+            case_dossier_path=src_ctx.case_dossier_path,
+            qa_history=list(src_ctx.qa_history),
             completed_at=time.time(),
         )
         dst_state = self._get_session(target_session_key)
@@ -858,6 +927,9 @@ class SessionManager:
                 codex_session_id=prev.codex_session_id,
                 previous_conv_id=prev.last_conv_id,
                 previous_commands=list(prev.last_commands),
+                previous_detail_paths=list(prev.detail_paths or ([prev.last_detail_path] if prev.last_detail_path else [])),
+                case_dossier_path=prev.case_dossier_path,
+                previous_qa_history=list(prev.qa_history),
                 image_paths=merged_images[-6:],
             )
             return "ready", followup_req

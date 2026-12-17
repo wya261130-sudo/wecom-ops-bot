@@ -307,3 +307,120 @@ def test_company_preset_auto_loads_defaults_and_modules(tmp_path: Path, monkeypa
     assert cat.get("internal-svc") is not None
     assert "内部定制标签" in cat.get("internal-svc").tags
 
+
+def test_data_flow_graph_prompt_injection(tmp_path: Path):
+    import json
+    from wecom_ops_bot.backends.base import build_troubleshoot_prompt
+    from wecom_ops_bot.data_flow_graph import DataFlowGraph
+    from wecom_ops_bot.session_manager import IssueRequest
+
+    sample = {
+        "modules": [
+            {
+                "name": "alarm-engine",
+                "responsibility": "实时规则评估与告警状态机",
+                "debug_ports": ":16880",
+                "debug_endpoints": ["GET /debug/event_rules"],
+                "core_storage": "MySQL alarm_db",
+                "ha_sync_summary": "双机主备切换",
+                "error_keywords": ["FATAL", "timeout"],
+            }
+        ],
+        "flows": [
+            {
+                "id": "flow_alarm",
+                "name": "告警触发与展示主线",
+                "compact_chains": ["msg-broker --[NATS]--> alarm-engine --[gRPC]--> alarm-store"],
+                "hops": [{"from": "msg-broker", "to": "alarm-engine"}],
+                "bisection_checkpoints": ["先查 :16880/debug/event_rules 验证规则是否触发"],
+            }
+        ],
+        "edges": [
+            {
+                "from": "msg-broker",
+                "to": "alarm-engine",
+                "protocol": "NATS",
+                "carrier": "spots.realtime",
+                "from_anchor": "msg-broker/pub.go:42",
+                "resolution": "cross_repo_resolved",
+            }
+        ],
+    }
+    (tmp_path / "data_flows.json").write_text(json.dumps(sample, ensure_ascii=False), encoding="utf-8")
+    graph = DataFlowGraph(tmp_path / "data_flows.json")
+    assert graph.is_loaded
+    hint = graph.format_prompt_hint(modules=["alarm-engine"], problem="告警未触发", deploy_mode="dual")
+    assert "系统有向数据链路与只读二分排查指南" in hint
+    assert "16880" in hint
+
+    req = IssueRequest(
+        endpoint="10.0.0.10:22",
+        deploy_mode="dual",
+        modules=["alarm-engine"],
+        problem="告警未触发",
+        requirement="排查根因",
+    )
+    prompt = build_troubleshoot_prompt(req, tmp_path)
+    assert "系统有向数据链路与只读二分排查指南" in prompt
+
+def test_followup_case_dossier_and_no_repeat_triage(tmp_path: Path):
+    """验证多轮追问累积现场档案不丢首轮证据、透传详情文件路径与数据链路。"""
+    from wecom_ops_bot.backends.base import build_troubleshoot_prompt
+    from wecom_ops_bot.kb_manager import HistoryKBManager
+    from wecom_ops_bot.session_manager import IssueRequest, SessionManager
+
+    kb = HistoryKBManager(tmp_path)
+    mgr = SessionManager(kb=kb, context_file=tmp_path / "session_context.json")
+
+    # 首轮排查完成
+    act0, req0 = mgr.handle_incoming(
+        "group:case1",
+        "环境信息：10.0.0.10:22\n涉及模块：xanole\n问题：方案原本是A，现在变成B了\n需求：排查定位根因",
+    )
+    assert act0 == "ready" and isinstance(req0, IssueRequest)
+    detail1 = tmp_path / "r1.md"
+    detail1.write_text("# 首轮完整证据\nMySQL 地址 172.17.30.19:4006", encoding="utf-8")
+    mgr.record_completed(
+        "group:case1",
+        req0,
+        "首轮结论：确认 DB 位于 172.17.30.19:4006，xanole 版本 1.3.760。",
+        last_conv_id="conv-r0",
+        last_commands=["cat /opt/app/xanole/VERSION"],
+        last_detail_path=str(detail1),
+    )
+
+    # 第 1 轮追问
+    act1, req1 = mgr.handle_incoming("group:case1", "查一下昨晚是谁改的方案")
+    assert act1 == "ready" and isinstance(req1, IssueRequest)
+    assert req1.followup_round == 1
+    assert req1.case_dossier_path and Path(req1.case_dossier_path).exists()
+    assert str(detail1) in req1.previous_detail_paths
+
+    detail2 = tmp_path / "r2.md"
+    detail2.write_text("# 第1轮追问证据\n锁定账号 admin", encoding="utf-8")
+    mgr.record_completed(
+        "group:case1",
+        req1,
+        "第1轮结论：22:52 由 admin 修改方案。",
+        last_conv_id="conv-r1",
+        last_commands=["grep admin /opt/log/xauthoritygo.log"],
+        last_detail_path=str(detail2),
+    )
+
+    # 第 2 轮追问：必须完整保留首轮与第1轮档案、问答脉络与严禁重复定位约束
+    act2, req2 = mgr.handle_incoming("group:case1", "看看改之前备份包里的原文是什么")
+    assert act2 == "ready" and isinstance(req2, IssueRequest)
+    assert req2.followup_round == 2
+    assert len(req2.previous_detail_paths) == 2
+    assert len(req2.previous_qa_history) == 2
+
+    dossier_text = Path(req2.case_dossier_path).read_text(encoding="utf-8")
+    assert "首轮结论：确认 DB 位于 172.17.30.19:4006" in dossier_text
+    assert "第1轮结论：22:52 由 admin 修改方案" in dossier_text
+
+    prompt2 = build_troubleshoot_prompt(req2, tmp_path)
+    assert "前序完整排查档案" in prompt2
+    assert "严禁重复执行" in prompt2
+    assert "更早轮次排查脉络" in prompt2
+        assert req2.case_dossier_path in prompt2
+

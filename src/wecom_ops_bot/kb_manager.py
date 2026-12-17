@@ -114,8 +114,12 @@ class HistoryKBManager:
             self._docs = []
             return 0
 
+        skip_dirs = {"logs", "reports", ".venv", "__pycache__", ".pytest_cache", ".git"}
         for path in sorted(self.root_dir.rglob("*")):
             if not path.is_file():
+                continue
+            rel_parts = path.relative_to(self.root_dir).parts
+            if any(part in skip_dirs for part in rel_parts[:-1]):
                 continue
             if path.name.startswith("~$"):  # 跳过 Office 临时锁文件
                 continue
