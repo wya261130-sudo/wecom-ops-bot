@@ -84,6 +84,13 @@ def install_antigravity_hook(project_root: Path, hooks_path: Path | None = None)
                 "timeout": 5,
             }
         ],
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": cmd,
+                "timeout": 5,
+            }
+        ],
     }
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

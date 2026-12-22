@@ -12,6 +12,7 @@ import argparse
 import base64
 import json
 import os
+import posixpath
 import re
 import shlex
 import time
@@ -578,10 +579,249 @@ def _validate_timeout_args(args: list[str]) -> None:
 
 SLOW_SCAN_BASE_CMDS = frozenset({"zgrep", "zcat", "xzcat", "bzcat", "tar", "unzip", "gzip"})
 MIN_SLOW_SCAN_TIMEOUT = 180
+DUMP_WRITE_BASE_CMDS = frozenset({"gs_dump", "gs_dumpall", "mysqldump", "pg_dump", "su"})
+MIN_DUMP_TIMEOUT = 300
+
+DEFAULT_SAFE_WRITE_DIRS: tuple[str, ...] = ("/tmp", "/opt/data/backup")
+ALLOWED_CONTROLLED_WRITE_COMMANDS: frozenset[str] = frozenset(
+    {"su", "mkdir", "chown", "chmod", "gs_dump", "gs_dumpall", "mysqldump", "pg_dump", "cp", "mv"}
+)
+SAFE_USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_.\-]{0,31}$", re.IGNORECASE)
 
 
-def effective_command_timeout(command: str, base_timeout: int) -> int:
-    """对 zgrep / zcat / tar 等大压缩包扫描命令自动放宽超时上限（至少 180s），普通命令保持 base_timeout。"""
+def parse_safe_write_dirs(raw: str | tuple[str, ...] | list[str] | None) -> tuple[str, ...]:
+    if raw is None:
+        return DEFAULT_SAFE_WRITE_DIRS
+    items = [x.strip() for x in raw.split(",")] if isinstance(raw, str) else [str(x).strip() for x in raw]
+    cleaned: list[str] = []
+    for item in items:
+        if not item:
+            continue
+        norm = posixpath.normpath(item)
+        if norm.startswith("/") and norm != "/":
+            cleaned.append(norm)
+    return tuple(cleaned) or DEFAULT_SAFE_WRITE_DIRS
+
+
+def _is_path_under_safe_dirs(raw_path: str, safe_dirs: tuple[str, ...]) -> bool:
+    """严格校验远端路径必须为绝对路径，且归一化后严格位于安全写目录白名单内（禁止 .. 越狱与写根目录本身）。"""
+    p = (raw_path or "").strip()
+    if not p.startswith("/"):
+        return False
+    if any(ch in p for ch in ("*", "?", "[", "]")):
+        return False
+    norm = posixpath.normpath(p)
+    for base in safe_dirs:
+        b = posixpath.normpath(base)
+        if norm == b or norm.startswith(b + "/"):
+            return True
+    return False
+
+
+def _require_safe_path(raw_path: str, safe_dirs: tuple[str, ...], cmd_label: str) -> None:
+    if not _is_path_under_safe_dirs(raw_path, safe_dirs):
+        allowed_txt = "、".join(safe_dirs)
+        raise ReadOnlyCommandError(
+            f"{cmd_label} 目标路径 `{raw_path}` 不在允许的安全写目录（{allowed_txt}）内，已拦截"
+        )
+
+
+def _validate_controlled_write_segment(segment: str, safe_dirs: tuple[str, ...], depth: int = 0) -> None:
+    """校验单段受控写/导出命令（仅在企微人工「确认执行」后调用）。"""
+    if depth > 2:
+        raise ReadOnlyCommandError("受控命令嵌套层级过深，已拦截")
+    try:
+        tokens = shlex.split(segment, posix=True)
+    except ValueError as exc:
+        raise ReadOnlyCommandError(f"命令语法无法解析，已拒绝执行: {exc}") from exc
+    if not tokens:
+        raise ReadOnlyCommandError("禁止空管道段")
+
+    cmd_name = tokens[0].rsplit("/", 1)[-1]
+    args = tokens[1:]
+
+    # 1. 普通只读命令复用原有严格白名单（tar 在受控写模式下额外支持 -c/-x 写入安全目录）
+    if cmd_name == "tar":
+        _validate_controlled_tar_args(args, safe_dirs)
+        return
+    if cmd_name in ALLOWED_BASE_COMMANDS:
+        _validate_single_segment(segment)
+        return
+    if cmd_name not in ALLOWED_CONTROLLED_WRITE_COMMANDS:
+        raise ReadOnlyCommandError(
+            f"命令 `{cmd_name}` 不在受控执行白名单内，已拒绝执行（允许的受控写/导出命令：{', '.join(sorted(ALLOWED_CONTROLLED_WRITE_COMMANDS))}）"
+        )
+
+    if cmd_name == "mkdir":
+        targets: list[str] = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in {"-m", "--mode", "-Z", "--context"}:
+                i += 2
+                continue
+            if a.startswith("-"):
+                i += 1
+                continue
+            targets.append(a)
+            i += 1
+        if not targets:
+            raise ReadOnlyCommandError("mkdir 缺少目标目录路径")
+        for t in targets:
+            _require_safe_path(t, safe_dirs, "mkdir")
+
+    elif cmd_name in {"chown", "chmod"}:
+        positional: list[str] = []
+        for a in args:
+            if a.startswith("-"):
+                continue
+            positional.append(a)
+        if len(positional) < 2:
+            raise ReadOnlyCommandError(f"{cmd_name} 缺少属主/权限或目标路径")
+        for t in positional[1:]:
+            _require_safe_path(t, safe_dirs, cmd_name)
+
+    elif cmd_name in {"gs_dump", "gs_dumpall", "pg_dump", "mysqldump"}:
+        # 校验输出文件参数（-f / --file / -r / --result-file）必须在安全目录内
+        out_paths: list[str] = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in {"-f", "--file", "-r", "--result-file"} and i + 1 < len(args):
+                out_paths.append(args[i + 1])
+                i += 2
+                continue
+            for pref in ("-f=", "--file=", "-r=", "--result-file="):
+                if a.startswith(pref):
+                    out_paths.append(a.split("=", 1)[1])
+                    break
+            else:
+                if len(a) > 2 and a[:2] in {"-f", "-r"} and a[2] == "/":
+                    out_paths.append(a[2:])
+            i += 1
+        for op in out_paths:
+            _require_safe_path(op, safe_dirs, cmd_name)
+
+    elif cmd_name == "cp":
+        positional = [a for a in args if not a.startswith("-")]
+        if len(positional) < 2:
+            raise ReadOnlyCommandError("cp 缺少源路径或目标路径")
+        _require_safe_path(positional[-1], safe_dirs, "cp")
+
+    elif cmd_name == "mv":
+        positional = [a for a in args if not a.startswith("-")]
+        if len(positional) < 2:
+            raise ReadOnlyCommandError("mv 缺少源路径或目标路径")
+        # mv 源与目标都必须在安全目录内，防止移走系统/业务文件
+        for p in positional:
+            _require_safe_path(p, safe_dirs, "mv")
+
+    elif cmd_name == "su":
+        # 仅允许 su [-] <user> -c "<受控单条命令>"，禁止交互式 shell
+        inner_cmd: str | None = None
+        target_user: str | None = None
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a in {"-", "-l", "--login", "-m", "-p", "--preserve-environment"}:
+                i += 1
+                continue
+            if a in {"-s", "--shell", "-g", "--group", "-G", "--supp-group"}:
+                i += 2
+                continue
+            if a in {"-c", "--command"} and i + 1 < len(args):
+                inner_cmd = args[i + 1]
+                i += 2
+                continue
+            if a.startswith("--command="):
+                inner_cmd = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a.startswith("-"):
+                raise ReadOnlyCommandError(f"su 不支持参数 `{a}`")
+            if target_user is None:
+                target_user = a
+                i += 1
+                continue
+            raise ReadOnlyCommandError(f"su 存在多余位置参数 `{a}`")
+        if target_user and not SAFE_USERNAME_RE.match(target_user):
+            raise ReadOnlyCommandError(f"su 目标用户名非法：`{target_user}`")
+        if not inner_cmd or not inner_cmd.strip():
+            raise ReadOnlyCommandError("su 必须通过 -c 指定单条受控命令，禁止交互式切换")
+        validate_controlled_write_command(inner_cmd, safe_dirs=safe_dirs, _depth=depth + 1)
+
+
+def _validate_controlled_tar_args(args: list[str], safe_dirs: tuple[str, ...]) -> None:
+    """受控写模式下的 tar：允许只读模式，或写入/解压到安全目录（仍禁 --to-command 等危险参数）。"""
+    try:
+        _validate_tar_args(args)
+        return
+    except ReadOnlyCommandError:
+        pass
+
+    forbidden_long = ("--to-command", "--checkpoint-action", "--rsh-command", "--use-compress-program", "--remove-files")
+    for a in args:
+        low = a.lower()
+        if any(low == fl or low.startswith(fl + "=") for fl in forbidden_long):
+            raise ReadOnlyCommandError(f"tar 禁止危险执行参数 `{a}`")
+
+    short_flags = _extract_tar_short_flags(args)
+    is_create = ("c" in short_flags) or ("--create" in args)
+    is_extract = ("x" in short_flags) or ("--extract" in args) or ("--get" in args)
+
+    f_path = ""
+    c_dir = ""
+    for idx, a in enumerate(args):
+        if a in {"-f", "--file"} and idx + 1 < len(args):
+            f_path = args[idx + 1]
+        elif a.startswith("--file="):
+            f_path = a.split("=", 1)[1]
+        elif a.startswith("-") and not a.startswith("--") and "f" in a[1:] and idx + 1 < len(args):
+            f_path = args[idx + 1]
+        if a in {"-C", "--directory"} and idx + 1 < len(args):
+            c_dir = args[idx + 1]
+        elif a.startswith("--directory="):
+            c_dir = a.split("=", 1)[1]
+
+    if is_create:
+        if not f_path:
+            raise ReadOnlyCommandError("tar 创建归档必须通过 -f 指定输出路径（且在安全目录内）")
+        _require_safe_path(f_path, safe_dirs, "tar -c")
+        return
+    if is_extract:
+        if not c_dir:
+            raise ReadOnlyCommandError("tar 解压落盘必须通过 -C 指定目标目录（且在安全目录内）")
+        _require_safe_path(c_dir, safe_dirs, "tar -x")
+        return
+    raise ReadOnlyCommandError("tar 参数不合法，仅允许只读模式或向安全目录创建/解压归档")
+
+
+def validate_controlled_write_command(
+    command: str,
+    safe_dirs: tuple[str, ...] = DEFAULT_SAFE_WRITE_DIRS,
+    _depth: int = 0,
+) -> str:
+    """校验经人工二次确认的受控写/导出命令（严禁破坏性命令、严禁越权写非安全目录、严禁 shell 注入）。"""
+    cleaned = command.strip()
+    if not cleaned:
+        raise ReadOnlyCommandError("命令不能为空")
+    check_text = SAFE_STDERR_DEVNULL_RE.sub(" ", cleaned).strip()
+    unquoted = _strip_quoted_strings(check_text)
+    for pattern, reason in FORBIDDEN_SHELL_PATTERNS:
+        if pattern.search(unquoted):
+            raise ReadOnlyCommandError(reason)
+
+    segments = _split_pipeline(check_text)
+    if not segments:
+        raise ReadOnlyCommandError("命令不能为空")
+    for seg in segments:
+        _validate_controlled_write_segment(seg, safe_dirs=safe_dirs, depth=_depth)
+    return cleaned
+
+
+def effective_command_timeout(command: str, base_timeout: int, allow_controlled_write: bool = False) -> int:
+    """对 zgrep/tar 等大压缩包扫描放宽至 >=180s；受控导出命令（gs_dump/mysqldump/su）放宽至 >=300s。"""
+    eff = base_timeout
     for seg in _split_pipeline(command):
         try:
             tokens = shlex.split(seg, posix=True)
@@ -595,9 +835,11 @@ def effective_command_timeout(command: str, base_timeout: int) -> int:
                 if not tok.startswith("-") and not re.fullmatch(r"\d+(?:\.\d+)?s?", tok):
                     cmd_name = tok.rsplit("/", 1)[-1]
                     break
-        if cmd_name in SLOW_SCAN_BASE_CMDS:
-            return max(base_timeout, MIN_SLOW_SCAN_TIMEOUT)
-    return base_timeout
+        if allow_controlled_write and cmd_name in DUMP_WRITE_BASE_CMDS:
+            eff = max(eff, MIN_DUMP_TIMEOUT)
+        elif cmd_name in SLOW_SCAN_BASE_CMDS:
+            eff = max(eff, MIN_SLOW_SCAN_TIMEOUT)
+    return eff
 
 
 SAFE_STDERR_DEVNULL_RE = re.compile(r"(?:^|\s)2\s*>\s*/dev/null(?=\s|\||$)")
@@ -852,18 +1094,34 @@ class ReadOnlySSHClient:
         node: NodeTarget = "direct",
         compress: bool = True,
         hops: list[str] | None = None,
+        *,
+        allow_controlled_write: bool = False,
+        safe_write_dirs: tuple[str, ...] | None = None,
     ) -> SSHExecResult:
-        """先校验步数预算、跳转门控与只读白名单，再连接远端执行，按需启用智能日志压缩。"""
+        """先校验步数预算、跳转门控与安全白名单，再连接远端执行，按需启用智能日志压缩。
+
+        默认 allow_controlled_write=False（100% 严格只读）；仅当企微人工二次确认后才允许以受控写模式执行。
+        """
         used_before = self._count_used_calls()
         if self.max_calls > 0 and used_before >= self.max_calls:
             raise SSHBudgetExceededError(used_calls=used_before, max_calls=self.max_calls)
 
         route_label = " -> ".join(hops) if hops else node
+        dirs = parse_safe_write_dirs(safe_write_dirs) if safe_write_dirs else DEFAULT_SAFE_WRITE_DIRS
         try:
-            validated = validate_readonly_command(command)
+            validated = (
+                validate_controlled_write_command(command, safe_dirs=dirs)
+                if allow_controlled_write
+                else validate_readonly_command(command)
+            )
             remote_cmd, route_label = self._build_remote_command(validated, node=node, hops=hops)
         except ReadOnlyCommandError as exc:
-            self._record_audit(node=route_label, command=command.strip(), status="BLOCKED", reason=str(exc))
+            self._record_audit(
+                node=route_label,
+                command=command.strip(),
+                status="WRITE_BLOCKED" if allow_controlled_write else "BLOCKED",
+                reason=str(exc),
+            )
             raise
 
         client = paramiko.SSHClient()
@@ -880,7 +1138,9 @@ class ReadOnlySSHClient:
                 look_for_keys=False,
                 allow_agent=False,
             )
-            eff_timeout = effective_command_timeout(validated, self.command_timeout)
+            eff_timeout = effective_command_timeout(
+                validated, self.command_timeout, allow_controlled_write=allow_controlled_write
+            )
             _, stdout_ch, stderr_ch = client.exec_command(remote_cmd, timeout=eff_timeout)
             chan = stdout_ch.channel
             chan.settimeout(1.0)
@@ -932,10 +1192,12 @@ class ReadOnlySSHClient:
                 raw_err, _ = truncate_keep_head_and_tail(raw_err, 4000)
 
             self._local_calls += 1
+            ok_status = "WRITE_OK" if allow_controlled_write else "OK"
+            nz_status = "WRITE_NONZERO" if allow_controlled_write else "NONZERO"
             self._record_audit(
                 node=route_label,
                 command=validated,
-                status="OK" if exit_code == 0 else "NONZERO",
+                status=ok_status if exit_code == 0 else nz_status,
                 exit_code=exit_code,
             )
             used_after = used_before + 1

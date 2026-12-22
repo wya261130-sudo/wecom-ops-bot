@@ -424,3 +424,107 @@ def test_followup_case_dossier_and_no_repeat_triage(tmp_path: Path):
     assert "更早轮次排查脉络" in prompt2
         assert req2.case_dossier_path in prompt2
 
+
+def test_explicit_non_troubleshoot_requirement_triggers_ready(tmp_path: Path):
+    """显式填写任意有效需求（如列出设备/统计/导出）均应直接触发，不再卡死固定关键词。"""
+    from wecom_ops_bot.kb_manager import HistoryKBManager
+    from wecom_ops_bot.session_manager import IssueRequest, SessionManager
+
+    mgr = SessionManager(kb=HistoryKBManager(tmp_path))
+    act, req = mgr.handle_incoming(
+        "single:req_relax",
+        "环境信息：10.0.0.10:10001\n"
+        "需求：帮我把这些涉及到的设备列出来发给我\n"
+        "问题：大量设备使用了不准确的物模型",
+    )
+    assert act == "ready" and isinstance(req, IssueRequest)
+    assert req.requirement == "帮我把这些涉及到的设备列出来发给我"
+
+
+def test_controlled_write_validation_and_confirm_flow(tmp_path: Path):
+    """验证默认只读仍拦截写命令，受控写仅放行安全目录，且必须经人工二次「确认执行」放行。"""
+    from wecom_ops_bot.app import extract_ops_exec_commands
+    from wecom_ops_bot.kb_manager import HistoryKBManager
+    from wecom_ops_bot.readonly_ssh import (
+        ReadOnlyCommandError,
+        effective_command_timeout,
+        validate_controlled_write_command,
+        validate_readonly_command,
+    )
+    from wecom_ops_bot.session_manager import PendingExec, SessionManager
+
+    # 1. 默认只读白名单必须继续严格拦截 su / mkdir / chown / gs_dump
+    for write_cmd in (
+        "mkdir -p /tmp/db_dump",
+        "chown omm:dbgrp /tmp/db_dump",
+        'su - omm -c "gs_dump -f /tmp/db_dump/xtwin.sql -p 15400 xtwin"',
+    ):
+        with pytest.raises(ReadOnlyCommandError):
+            validate_readonly_command(write_cmd)
+
+    # 2. 受控写模式放行安全目录（/tmp, /opt/data/backup）内的合法命令
+    allowed = [
+        "mkdir -p /tmp/db_dump",
+        "chown omm:dbgrp /tmp/db_dump",
+        "chmod 750 /opt/data/backup/dump_dir",
+        'su - omm -c "gs_dump -f /tmp/db_dump/xtwin.sql -p 15400 xtwin"',
+        "gs_dump -f /opt/data/backup/xtwin.sql -p 15400 xtwin",
+        "mysqldump -u root -r /tmp/db_dump/xanole.sql xanole",
+        "tar -czf /tmp/db_dump/logs.tar.gz /opt/log/xanole.log",
+        "cp /opt/log/xanole.log /tmp/xanole.log",
+        "mv /tmp/xanole.log /opt/data/backup/xanole.log",
+    ]
+    for cmd in allowed:
+        assert validate_controlled_write_command(cmd) == cmd
+
+    assert effective_command_timeout('su - omm -c "gs_dump -f /tmp/a.sql db"', 60, allow_controlled_write=True) == 300
+
+    # 3. 越权目录、路径穿越、破坏性命令、无 -c 的交互式 su、shell 注入全部硬拦截
+    blocked = [
+        "mkdir -p /opt/app/evil",
+        "mkdir -p /tmp/../etc/evil",
+        "chown omm:dbgrp /etc/passwd",
+        "gs_dump -f /opt/app/xtwin.sql xtwin",
+        'su - omm -c "rm -rf /tmp/db_dump"',
+        "su - omm",
+        "mv /etc/hosts /tmp/hosts",
+        "rm -rf /tmp/db_dump",
+        "mkdir -p /tmp/a && rm -rf /tmp/a",
+        "tar -czf /etc/out.tar.gz /opt/log",
+    ]
+    for cmd in blocked:
+        with pytest.raises(ReadOnlyCommandError):
+            validate_controlled_write_command(cmd)
+
+    # 4. 提取 AI 建议的 ops-exec 代码块 + 二次确认状态机
+    sample_report = (
+        "## 结论与根因摘要\n需要导出库表对比。\n"
+        "```ops-exec\n"
+        "# 创建目录并导出\n"
+        "mkdir -p /tmp/db_dump\n"
+        'su - omm -c "gs_dump -f /tmp/db_dump/xtwin.sql xtwin"\n'
+        "```\n"
+    )
+    extracted = extract_ops_exec_commands(sample_report)
+    assert len(extracted) == 2
+
+    mgr = SessionManager(kb=HistoryKBManager(tmp_path))
+    pe = mgr.set_pending_exec(
+        "single:ops1",
+        endpoint="10.0.0.10:22",
+        ssh_user="root",
+        ssh_password="pwd",
+        commands=extracted,
+    )
+    # 错误确认码拦截
+    act_bad, msg_bad = mgr.handle_incoming("single:ops1", "确认执行 0000")
+    assert act_bad == "need_more_info" and "不匹配" in str(msg_bad)
+    # 正确确认码放行
+    act_ok, payload_ok = mgr.handle_incoming("single:ops1", f"确认执行 {pe.code}")
+    assert act_ok == "exec_confirmed" and isinstance(payload_ok, PendingExec)
+    assert payload_ok.commands == extracted
+    # 取消执行
+    mgr.set_pending_exec("single:ops1", endpoint="10.0.0.10:22", ssh_user="root", ssh_password="pwd", commands=extracted)
+    act_c, msg_c = mgr.handle_incoming("single:ops1", "取消执行")
+    assert act_c == "archive_saved" and "已取消" in str(msg_c)
+

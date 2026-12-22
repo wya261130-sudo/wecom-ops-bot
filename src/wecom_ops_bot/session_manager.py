@@ -47,12 +47,16 @@ ENDPOINT_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b")
 # 测点 ID 典型模式（如 0_4171_1_1_0）
 POINT_ID_RE = re.compile(r"\b\d+_\d+(?:_\d+){1,4}\b")
 
-# 触发排查意图关键词
-TROUBLESHOOT_INTENT_RE = re.compile(r"(排查|定位|分析|查一下|看看|故障|异常|报错|告警)")
+# 触发只读排查/查询意图关键词（用于未显式写“需求：”时的自动补全）
+TROUBLESHOOT_INTENT_RE = re.compile(
+    r"(排查|定位|分析|查一下|查询|列出|列出来|统计|导出|汇总|核对|整理|确认|看看|故障|异常|报错|告警)"
+)
 ARCHIVE_CONFIRM_RE = re.compile(r"^(?:确认归档|确认入库|保存文档|归档|入库|保存报告)(?:\s+(.+?))?[!！。.\s]*$")
 ARCHIVE_APPEND_RE = re.compile(r"^(?:追加归档|追加|合并归档)[!！。.\s]*$")
 ARCHIVE_NEW_RE = re.compile(r"^(?:新建归档|强制新建|独立归档)[!！。.\s]*$")
 ARCHIVE_CANCEL_RE = re.compile(r"^(?:取消归档|不归档|放弃归档)[!！。.\s]*$")
+EXEC_CONFIRM_RE = re.compile(r"^(?:确认执行|同意执行|执行确认)(?:\s+([A-Za-z0-9]{4,8}))?[!！。.\s]*$", re.IGNORECASE)
+EXEC_CANCEL_RE = re.compile(r"^(?:取消执行|拒绝执行|放弃执行)[!！。.\s]*$", re.IGNORECASE)
 RESET_CMD_RE = re.compile(r"^(?:重置|清空|重新开始|新问题|/reset|/clear|/new)[!！。.\s]*$", re.IGNORECASE)
 VIEW_DETAIL_CMD_RE = re.compile(r"^(?:查看详情|详情|完整报告|看详情|展开详情|查看报告|/detail)[!！。.\s]*$", re.IGNORECASE)
 DOWNLOAD_DOC_CMD_RE = re.compile(
@@ -112,7 +116,7 @@ class IssueRequest:
             missing.append("环境信息")
         if not self.problem:
             missing.append("问题")
-        if not self.requirement or not TROUBLESHOOT_INTENT_RE.search(self.requirement):
+        if not self.requirement or len(self.requirement.strip()) < 2:
             missing.append("需求")
         return missing
 
@@ -154,12 +158,29 @@ class CompletedContext:
 
 
 @dataclass
+class PendingExec:
+    """等待人工在企微二次确认的受控写/导出运维命令批次（10 分钟有效）。"""
+
+    code: str
+    endpoint: str
+    ssh_user: str
+    ssh_password: str
+    commands: list[str]
+    deploy_mode: DeployMode = "single"
+    node: str = "direct"
+    hops: list[str] = field(default_factory=list)
+    source_desc: str = ""
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
 class SessionState:
     """按群聊/私聊维度保存的短时会话状态。"""
 
     draft: IssueRequest = field(default_factory=IssueRequest)
     draft_updated_at: float = 0.0
     pending_archive: PendingArchive | None = None
+    pending_exec: PendingExec | None = None
     last_completed: CompletedContext | None = None
     updated_at: float = field(default_factory=time.time)
 
@@ -434,6 +455,48 @@ class SessionManager:
             problem=problem,
             audit_file=audit_file,
         )
+
+    def set_pending_exec(
+        self,
+        session_key: str,
+        *,
+        endpoint: str,
+        ssh_user: str,
+        ssh_password: str,
+        commands: list[str],
+        deploy_mode: DeployMode = "single",
+        node: str = "direct",
+        hops: list[str] | None = None,
+        source_desc: str = "",
+    ) -> PendingExec:
+        import uuid
+
+        code = uuid.uuid4().hex[:4].upper()
+        pe = PendingExec(
+            code=code,
+            endpoint=endpoint,
+            ssh_user=ssh_user or self.default_ssh_user,
+            ssh_password=ssh_password or self.default_ssh_password,
+            commands=list(commands),
+            deploy_mode=deploy_mode,
+            node=node,
+            hops=list(hops or []),
+            source_desc=source_desc,
+        )
+        state = self._get_session(session_key)
+        state.pending_exec = pe
+        return pe
+
+    def get_active_endpoint_creds(self, session_key: str) -> tuple[str, str, str, DeployMode] | None:
+        """获取当前会话最近一次排查的环境入口与 SSH 凭据（供 /exec 沿用）。"""
+        state = self._get_session(session_key)
+        if state.last_completed is not None and state.last_completed.request.endpoint:
+            r = state.last_completed.request
+            return r.endpoint, r.ssh_user, r.ssh_password, r.deploy_mode
+        if state.draft.endpoint:
+            d = state.draft
+            return d.endpoint, d.ssh_user or self.default_ssh_user, d.ssh_password or self.default_ssh_password, d.deploy_mode
+        return None
 
     def _finalize_archive_with_sop(self, pending: PendingArchive, saved_path: Path, mode_label: str) -> str:
         kb_url = getattr(self.kb, "kb_url", "")
@@ -762,6 +825,29 @@ class SessionManager:
         if RESET_CMD_RE.match(text):
             self.reset_session(session_key)
             return "reset", "已清空当前会话的排查草稿与追问上下文，可以重新发送新的问题信息。"
+
+        if EXEC_CANCEL_RE.match(text):
+            if state.pending_exec is not None:
+                state.pending_exec = None
+                return "archive_saved", "已取消待执行的受控运维命令，未对目标环境做任何改动。"
+            return "need_more_info", "当前没有待确认执行的运维命令。"
+
+        m_exec_ok = EXEC_CONFIRM_RE.match(text)
+        if m_exec_ok:
+            pe = state.pending_exec
+            if pe is None:
+                return "need_more_info", "当前没有待确认执行的运维命令。如需发起受控操作，请先发送 `/exec <命令>`。"
+            if (time.time() - pe.created_at) > 600:
+                state.pending_exec = None
+                return "need_more_info", f"待执行任务 `{pe.code}` 已超过 10 分钟有效期并自动失效，请重新发起 `/exec`。"
+            given_code = (m_exec_ok.group(1) or "").strip().upper()
+            if given_code and given_code != pe.code:
+                return (
+                    "need_more_info",
+                    f"❌ 确认码不匹配（当前待执行任务码为 **`{pe.code}`**，你输入了 `{given_code}`）。请核对后回复 `确认执行 {pe.code}` 或 `取消执行`。",
+                )
+            state.pending_exec = None
+            return "exec_confirmed", pe
 
         m_dl_arch = DOWNLOAD_ARCHIVE_CMD_RE.match(text)
         if m_dl_arch:

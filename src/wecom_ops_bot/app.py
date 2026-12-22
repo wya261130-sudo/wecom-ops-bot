@@ -36,13 +36,25 @@ from wecom_ops_bot.metrics import record_run_metric
 from wecom_ops_bot.module_catalog import ModuleCatalog
 from wecom_ops_bot.pending_tasks import PendingTask, PendingTaskStore
 from wecom_ops_bot.preflight import run_preflight_triage
+from wecom_ops_bot.readonly_ssh import (
+    ReadOnlyCommandError,
+    ReadOnlySSHClient,
+    parse_safe_write_dirs,
+    validate_controlled_write_command,
+)
 from wecom_ops_bot.report_formatter import (
     export_markdown_to_docx,
     extract_archive_title,
     format_wecom_brief_reply,
     save_detail_report,
 )
-from wecom_ops_bot.session_manager import IssueRequest, SessionManager, detect_deploy_mode, strip_at_mentions
+from wecom_ops_bot.session_manager import (
+    IssueRequest,
+    PendingExec,
+    SessionManager,
+    detect_deploy_mode,
+    strip_at_mentions,
+)
 from wecom_ops_bot.sop_manager import SOPManager
 from wecom_ops_bot.wecom_client import (
     IncomingWeComMessage,
@@ -64,6 +76,19 @@ HELP_CMD_RE = re.compile(
     r"^(?:/help|/commands|/menu|帮助|指令|命令|菜单|用法|指令列表|所有指令|帮助文档)[?？!！。.\s]*$",
     re.IGNORECASE,
 )
+OPS_EXEC_BLOCK_RE = re.compile(r"```ops-exec\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
+
+
+def extract_ops_exec_commands(report: str) -> list[str]:
+    """从排查报告中提取 AI 建议执行的受控运维命令（```ops-exec ... ``` 代码块）。"""
+    cmds: list[str] = []
+    for m in OPS_EXEC_BLOCK_RE.finditer(report or ""):
+        for raw_line in m.group(1).splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            cmds.append(line)
+    return cmds
 
 
 def build_help_markdown() -> str:
@@ -104,7 +129,8 @@ def build_help_markdown() -> str:
         "- **报告与归档**：`查看详情` / `/detail` ｜ `下载文档 [docx|md]` ｜ `确认归档 [标题]` ｜ `追加归档` / `新建归档` / `取消归档`\n"
         "- **知识库管理**：`查看已归档` / `/kb [关键词]` ｜ `查看归档 <编号>` ｜ `下载归档 <编号>` ｜ `/import [路径]`\n"
         "- **模块标签目录**：`/mod` ｜ `/mod show <模块>` ｜ `/mod tag <标签>` ｜ `/mod match <描述>` ｜ `/mod set <模块> <字段> +<值>` ｜ `/mod add` / `/mod del` / `/mod help`\n"
-        "- **系统与运维**：`/help`（或 `帮助`/`指令`）｜ `/status` ｜ `/use <后端>` ｜ `/model <模型>` ｜ `/reload` ｜ `/fetch <会话ID前8位>` ｜ `/metrics`"
+        "- **系统与运维**：`/help`（或 `帮助`/`指令`）｜ `/status` ｜ `/use <后端>` ｜ `/model <模型>` ｜ `/reload` ｜ `/fetch <会话ID前8位>` ｜ `/metrics`\n"
+        "- **受控运维执行（需人工二次确认，仅限安全目录 `/tmp`、`/opt/data/backup`）**：`/exec <命令（可多行）>` → 核对后回复 `确认执行 <确认码>` 放行 ｜ `取消执行` 放弃（支持 `mkdir`/`chown`/`su - <用户> -c ...`/`gs_dump`/`mysqldump`/`pg_dump`/`tar`）"
     )
 
 
@@ -312,6 +338,9 @@ class OpsBotService:
                 f"- 当前模型：`{self.registry.active_model or '默认'}`（重载前：`{prev_model or '默认'}`）"
             )
 
+        if cmd in {"/exec", "/run"}:
+            return self._stage_controlled_exec(session_key, arg)
+
         if cmd == "/resume":
             if not arg:
                 return self.sessions.format_recent_sessions()
@@ -346,6 +375,161 @@ class OpsBotService:
             )
 
         return None
+
+    def _stage_controlled_exec(self, session_key: str, raw_arg: str) -> str:
+        """解析 /exec 多行命令，校验安全目录白名单并生成人工二次确认卡片（不直接执行）。"""
+        safe_dirs = parse_safe_write_dirs(self.config.safe_write_dirs)
+        if not raw_arg.strip():
+            return (
+                "### 受控运维命令执行（需人工二次确认）\n"
+                f"- **允许的受控写/导出命令**：`mkdir`、`chown`、`chmod`、`su - <用户> -c \"...\"`、`gs_dump`、`gs_dumpall`、`mysqldump`、`pg_dump`、`cp`、`mv`、`tar`\n"
+                f"- **允许写入的安全目录**：`{'`、`'.join(safe_dirs)}`\n"
+                "- **用法示例**（支持多行依次执行，自动沿用当前会话环境）：\n"
+                "  ```text\n"
+                "  /exec\n"
+                "  mkdir -p /tmp/db_dump\n"
+                "  chown omm:dbgrp /tmp/db_dump\n"
+                "  su - omm -c \"gs_dump -f /tmp/db_dump/xtwin.sql -p 15400 xtwin\"\n"
+                "  ```"
+            )
+
+        lines = [ln.strip() for ln in raw_arg.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        endpoint = ""
+        ssh_user = self.config.default_ssh_user
+        ssh_password = self.config.default_ssh_password
+        deploy_mode = "single"
+        commands: list[str] = []
+
+        # 优先沿用当前会话已有的环境与凭据
+        active = self.sessions.get_active_endpoint_creds(session_key)
+        if active is not None:
+            endpoint, ssh_user, ssh_password, deploy_mode = active
+
+        for ln in lines:
+            m_ep = re.match(r"^(?:环境信息|环境|目标|endpoint)\s*[:：]\s*(.+)$", ln, re.IGNORECASE)
+            if m_ep:
+                ep_val = m_ep.group(1).strip()
+                m_ip = re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b", ep_val)
+                if m_ip:
+                    endpoint = m_ip.group(0)
+                continue
+            m_ssh = re.match(r"^(?:ssh\s*信息|ssh)\s*[:：]\s*(.+)$", ln, re.IGNORECASE)
+            if m_ssh:
+                ssh_val = m_ssh.group(1)
+                m_u = re.search(r"(?:账号|用户|user)\s*[:：=]?\s*(\S+)", ssh_val, re.IGNORECASE)
+                m_p = re.search(r"(?:密码|口令|password|pass)\s*[:：=]?\s*(\S+)", ssh_val, re.IGNORECASE)
+                if m_u:
+                    ssh_user = m_u.group(1)
+                if m_p:
+                    ssh_password = m_p.group(1)
+                continue
+            commands.append(ln)
+
+        if not endpoint:
+            return "❌ 当前会话没有目标环境信息。请先发起一次排查，或在 `/exec` 第一行写 `环境信息：<IP:端口>`。"
+        if not commands:
+            return "❌ 未检测到待执行的命令，请在 `/exec` 后写明命令。"
+
+        validated_cmds: list[str] = []
+        for idx, c in enumerate(commands, 1):
+            try:
+                validated_cmds.append(validate_controlled_write_command(c, safe_dirs=safe_dirs))
+            except ReadOnlyCommandError as exc:
+                return f"🛡️ **第 {idx} 条命令未通过安全校验，已拦截**：\n- 命令：`{c}`\n- 原因：{exc}"
+
+        pe = self.sessions.set_pending_exec(
+            session_key,
+            endpoint=endpoint,
+            ssh_user=ssh_user,
+            ssh_password=ssh_password,
+            commands=validated_cmds,
+            deploy_mode=deploy_mode,  # type: ignore[arg-type]
+            source_desc="用户 /exec 发起",
+        )
+        return self._format_exec_confirm_card(pe, safe_dirs)
+
+    @staticmethod
+    def _format_exec_confirm_card(pe: PendingExec, safe_dirs: tuple[str, ...]) -> str:
+        cmd_block = "\n".join(f"{i}. {c}" for i, c in enumerate(pe.commands, 1))
+        return (
+            f"### ⚠️ 受控运维命令待人工确认（确认码：`{pe.code}`）\n"
+            f"- **目标环境**：`{pe.endpoint}`（账号：`{pe.ssh_user}`）\n"
+            f"- **安全目录校验**：✅ 仅限 `{'`、`'.join(safe_dirs)}`\n"
+            f"- **待执行命令（共 {len(pe.commands)} 条，按顺序执行，遇错即停）**：\n"
+            f"```bash\n{cmd_block}\n```\n"
+            f"> 请核对无误后回复 **`确认执行 {pe.code}`** 放行执行（10 分钟内有效）｜ 回复 **`取消执行`** 放弃"
+        )
+
+    async def _run_confirmed_exec(
+        self,
+        pe: PendingExec,
+        send_stream: StreamCallback,
+        operator: str = "",
+    ) -> None:
+        safe_dirs = parse_safe_write_dirs(self.config.safe_write_dirs)
+        audit_dir = self.project_root / "logs" / "audit"
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        audit_file = audit_dir / f"exec_{time.strftime('%Y%m%d_%H%M%S')}_{pe.code.lower()}.jsonl"
+
+        await send_stream(
+            f"⏳ 已收到人工确认（`{pe.code}`），正在 `{pe.endpoint}` 上按序执行 {len(pe.commands)} 条受控运维命令...",
+            False,
+        )
+
+        client = ReadOnlySSHClient(
+            endpoint=pe.endpoint,
+            username=pe.ssh_user,
+            password=pe.ssh_password,
+            default_port=self.config.default_ssh_port,
+            connect_timeout=self.config.ssh_connect_timeout,
+            command_timeout=self.config.ssh_command_timeout,
+            audit_file=audit_file,
+            max_calls=max(len(pe.commands) + 2, 10),
+            deploy_mode=pe.deploy_mode,
+        )
+
+        results_md: list[str] = [
+            f"### ✅ 受控运维命令执行结果（任务码：`{pe.code}` ｜ 环境：`{pe.endpoint}`）",
+            f"- **确认执行人**：`{operator or '未知'}` ｜ **审计日志**：`{audit_file.name}`",
+            "",
+        ]
+        all_ok = True
+        for idx, cmd in enumerate(pe.commands, 1):
+            await send_stream(
+                f"⏳ 正在执行第 {idx}/{len(pe.commands)} 条受控命令：\n`{cmd}`",
+                False,
+            )
+            try:
+                res = await asyncio.to_thread(
+                    client.execute,
+                    cmd,
+                    pe.node,  # type: ignore[arg-type]
+                    False,
+                    pe.hops or None,
+                    allow_controlled_write=True,
+                    safe_write_dirs=safe_dirs,
+                )
+                status_icon = "✅" if res.exit_code == 0 else "❌"
+                results_md.append(f"#### {idx}. {status_icon} `{cmd}`（退出码 `{res.exit_code}`）")
+                if res.stdout.strip():
+                    out_preview = res.stdout.strip()[:1500]
+                    results_md.append(f"```text\n{out_preview}\n```")
+                if res.stderr.strip():
+                    err_preview = res.stderr.strip()[:800]
+                    results_md.append(f"**stderr**：\n```text\n{err_preview}\n```")
+                if res.exit_code != 0:
+                    all_ok = False
+                    results_md.append(f"> ⚠️ 第 {idx} 条命令返回非零退出码，已中止后续命令执行。")
+                    break
+            except Exception as exc:
+                all_ok = False
+                results_md.append(f"#### {idx}. ❌ `{cmd}`\n- 执行异常：`{exc}`")
+                results_md.append(f"> ⚠️ 第 {idx} 条命令执行异常，已中止后续命令执行。")
+                break
+
+        if not all_ok:
+            results_md[0] = f"### ⚠️ 受控运维命令执行中断（任务码：`{pe.code}` ｜ 环境：`{pe.endpoint}`）"
+        await send_stream("\n".join(results_md), True)
 
     async def process_wecom_message(
         self,
@@ -405,6 +589,10 @@ class OpsBotService:
             image_paths=image_paths,
             quoted_text=quoted_text,
         )
+
+        if action == "exec_confirmed" and isinstance(payload, PendingExec):
+            await self._run_confirmed_exec(payload, send_stream=send_stream, operator=operator or session_key)
+            return
 
         if action == "download_archive":
             idx = int(str(payload or "0"))
@@ -758,6 +946,28 @@ class OpsBotService:
                 followup_round=current_req.followup_round,
                 conv_id=created_conv_id or current_req.previous_conv_id,
             )
+
+            # 若 AI 报告中包含 ```ops-exec``` 受控命令建议，校验通过后自动挂载人工二次确认卡片
+            suggested_cmds = extract_ops_exec_commands(report)
+            if suggested_cmds:
+                safe_dirs = parse_safe_write_dirs(self.config.safe_write_dirs)
+                valid_suggested: list[str] = []
+                for sc in suggested_cmds:
+                    try:
+                        valid_suggested.append(validate_controlled_write_command(sc, safe_dirs=safe_dirs))
+                    except ReadOnlyCommandError:
+                        continue
+                if valid_suggested:
+                    pe = self.sessions.set_pending_exec(
+                        session_key,
+                        endpoint=current_req.endpoint,
+                        ssh_user=current_req.ssh_user,
+                        ssh_password=current_req.ssh_password,
+                        commands=valid_suggested,
+                        deploy_mode=current_req.deploy_mode,
+                        source_desc="AI 排查建议",
+                    )
+                    brief_reply += "\n\n---\n" + self._format_exec_confirm_card(pe, safe_dirs)
 
             # 检查是否有外部后端（codex / local_ls）尚未消费的 /hint 引导线索 -> 自动无缝接力！
             remaining_hints = ctrl.pop_guidance()

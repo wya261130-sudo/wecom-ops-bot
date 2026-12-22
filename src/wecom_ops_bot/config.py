@@ -85,6 +85,8 @@ class AppConfig:
     weknora_email: str = ""
     weknora_password: str = ""
     weknora_tag_name: str = "企业微信故障报告"
+    # 受控写/导出操作允许的安全目录白名单（逗号分隔，仅人工二次「确认执行」后生效）
+    safe_write_dirs: str = "/tmp,/opt/data/backup"
 
     def effective_max_ssh_calls(self, deploy_mode: str = "single") -> int:
         """按部署形态自动分级计算单轮只读 SSH 步数预算（单机 1x、双机 1.5x、多机/容器集群 2x）。"""
@@ -156,4 +158,5 @@ class AppConfig:
             weknora_email=_get("WEKNORA_EMAIL", "").strip(),
             weknora_password=_get("WEKNORA_PASSWORD", ""),
             weknora_tag_name=_get("WEKNORA_TAG_NAME", "").strip(),
+            safe_write_dirs=_get("SAFE_WRITE_DIRS", "/tmp,/opt/data/backup").strip() or "/tmp,/opt/data/backup",
         )
