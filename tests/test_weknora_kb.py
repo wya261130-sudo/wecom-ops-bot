@@ -20,10 +20,10 @@ from wecom_ops_bot.weknora_kb import (
 
 def test_parse_weknora_kb_url():
     base, kb_id = parse_weknora_kb_url(
-        "http://10.0.0.15/platform/knowledge-bases/00000000-0000-0000-0000-000000000001/"
+        "http://10.0.0.15/platform/knowledge-bases/ee340af4-f112-4e85-8f61-6841f542195d/"
     )
     assert base == "http://10.0.0.15"
-    assert kb_id == "00000000-0000-0000-0000-000000000001"
+    assert kb_id == "ee340af4-f112-4e85-8f61-6841f542195d"
 
     with pytest.raises(ValueError):
         parse_weknora_kb_url("http://10.0.0.15/invalid/path")
@@ -45,7 +45,7 @@ def test_build_multipart_body():
 
 def test_weknora_manager_list_search_download_archive(tmp_path: Path):
     mgr = WeKnoraKBManager(
-        "http://10.0.0.15/platform/knowledge-bases/00000000-0000-0000-0000-000000000001",
+        "http://10.0.0.15/platform/knowledge-bases/ee340af4-f112-4e85-8f61-6841f542195d",
         email="u@example.com",
         password="pwd",
         cache_dir=tmp_path / "cache",
@@ -114,7 +114,7 @@ def test_weknora_manager_list_search_download_archive(tmp_path: Path):
 
 def test_create_kb_manager_factory_all_modes(tmp_path: Path):
     base_cfg = AppConfig.from_env(env_file=tmp_path / "missing.env")
-    url = "http://10.0.0.15/platform/knowledge-bases/00000000-0000-0000-0000-000000000001"
+    url = "http://10.0.0.15/platform/knowledge-bases/ee340af4-f112-4e85-8f61-6841f542195d"
 
     # 1. 默认 weknora 模式但未配 URL -> 自动回退本地目录
     cfg_fallback = AppConfig(**{**base_cfg.__dict__, "kb_mode": "weknora", "weknora_kb_url": "", "history_kb_dir": tmp_path})
@@ -158,7 +158,7 @@ def test_composite_kb_manager_search_and_dual_archive(tmp_path: Path):
     (local_dir / "本地案例_xstore磁盘满.md").write_text("# 本地案例\nxstore 磁盘写满导致查询超时", encoding="utf-8")
 
     remote = WeKnoraKBManager(
-        "http://10.0.0.15/platform/knowledge-bases/00000000-0000-0000-0000-000000000001",
+        "http://10.0.0.15/platform/knowledge-bases/ee340af4-f112-4e85-8f61-6841f542195d",
         email="u@example.com",
         password="pwd",
         cache_dir=tmp_path / "cache",
@@ -308,60 +308,34 @@ def test_company_preset_auto_loads_defaults_and_modules(tmp_path: Path, monkeypa
     assert "内部定制标签" in cat.get("internal-svc").tags
 
 
-def test_data_flow_graph_prompt_injection(tmp_path: Path):
-    import json
+def test_data_flow_graph_prompt_injection():
+    from pathlib import Path
     from wecom_ops_bot.backends.base import build_troubleshoot_prompt
     from wecom_ops_bot.data_flow_graph import DataFlowGraph
     from wecom_ops_bot.session_manager import IssueRequest
 
-    sample = {
-        "modules": [
-            {
-                "name": "alarm-engine",
-                "responsibility": "实时规则评估与告警状态机",
-                "debug_ports": ":16880",
-                "debug_endpoints": ["GET /debug/event_rules"],
-                "core_storage": "MySQL alarm_db",
-                "ha_sync_summary": "双机主备切换",
-                "error_keywords": ["FATAL", "timeout"],
-            }
-        ],
-        "flows": [
-            {
-                "id": "flow_alarm",
-                "name": "告警触发与展示主线",
-                "compact_chains": ["msg-broker --[NATS]--> alarm-engine --[gRPC]--> alarm-store"],
-                "hops": [{"from": "msg-broker", "to": "alarm-engine"}],
-                "bisection_checkpoints": ["先查 :16880/debug/event_rules 验证规则是否触发"],
-            }
-        ],
-        "edges": [
-            {
-                "from": "msg-broker",
-                "to": "alarm-engine",
-                "protocol": "NATS",
-                "carrier": "spots.realtime",
-                "from_anchor": "msg-broker/pub.go:42",
-                "resolution": "cross_repo_resolved",
-            }
-        ],
-    }
-    (tmp_path / "data_flows.json").write_text(json.dumps(sample, ensure_ascii=False), encoding="utf-8")
-    graph = DataFlowGraph(tmp_path / "data_flows.json")
+    root = Path(r"D:\project\antigravity\wecom-ops-bot")
+    graph = DataFlowGraph(root / "data_flows.json")
     assert graph.is_loaded
-    hint = graph.format_prompt_hint(modules=["alarm-engine"], problem="告警未触发", deploy_mode="dual")
-    assert "系统有向数据链路与只读二分排查指南" in hint
-    assert "16880" in hint
+    hint = graph.format_prompt_hint(
+        modules=["xanole", "xtwin"],
+        problem="主备机告警位置不一致",
+        deploy_mode="dual",
+    )
+    assert "跨模块根因二分定位图" in hint
+    assert "18600/debug/revision" in hint or "16880" in hint
+    assert len(hint) <= 2900
 
     req = IssueRequest(
         endpoint="10.0.0.10:22",
         deploy_mode="dual",
-        modules=["alarm-engine"],
-        problem="告警未触发",
+        modules=["xanole", "xtwin"],
+        problem="主备机告警位置不一致",
         requirement="排查根因",
     )
-    prompt = build_troubleshoot_prompt(req, tmp_path)
-    assert "系统有向数据链路与只读二分排查指南" in prompt
+    prompt = build_troubleshoot_prompt(req, root)
+    assert "跨模块根因二分定位图" in prompt
+
 
 def test_followup_case_dossier_and_no_repeat_triage(tmp_path: Path):
     """验证多轮追问累积现场档案不丢首轮证据、透传详情文件路径与数据链路。"""
@@ -385,7 +359,7 @@ def test_followup_case_dossier_and_no_repeat_triage(tmp_path: Path):
         req0,
         "首轮结论：确认 DB 位于 172.17.30.19:4006，xanole 版本 1.3.760。",
         last_conv_id="conv-r0",
-        last_commands=["cat /opt/app/xanole/VERSION"],
+        last_commands=["cat /opt/xbrother/xanole/VERSION"],
         last_detail_path=str(detail1),
     )
 
@@ -418,11 +392,12 @@ def test_followup_case_dossier_and_no_repeat_triage(tmp_path: Path):
     assert "首轮结论：确认 DB 位于 172.17.30.19:4006" in dossier_text
     assert "第1轮结论：22:52 由 admin 修改方案" in dossier_text
 
-    prompt2 = build_troubleshoot_prompt(req2, tmp_path)
+    prompt2 = build_troubleshoot_prompt(req2, Path(r"D:\project\antigravity\wecom-ops-bot"))
     assert "前序完整排查档案" in prompt2
     assert "严禁重复执行" in prompt2
     assert "更早轮次排查脉络" in prompt2
-        assert req2.case_dossier_path in prompt2
+    assert "跨模块根因二分定位图" in prompt2 or "上下游数据链路（按需查阅）" in prompt2
+    assert req2.case_dossier_path in prompt2
 
 
 def test_explicit_non_troubleshoot_requirement_triggers_ready(tmp_path: Path):
@@ -481,10 +456,10 @@ def test_controlled_write_validation_and_confirm_flow(tmp_path: Path):
 
     # 3. 越权目录、路径穿越、破坏性命令、无 -c 的交互式 su、shell 注入全部硬拦截
     blocked = [
-        "mkdir -p /opt/app/evil",
+        "mkdir -p /opt/xbrother/evil",
         "mkdir -p /tmp/../etc/evil",
         "chown omm:dbgrp /etc/passwd",
-        "gs_dump -f /opt/app/xtwin.sql xtwin",
+        "gs_dump -f /opt/xbrother/xtwin.sql xtwin",
         'su - omm -c "rm -rf /tmp/db_dump"',
         "su - omm",
         "mv /etc/hosts /tmp/hosts",

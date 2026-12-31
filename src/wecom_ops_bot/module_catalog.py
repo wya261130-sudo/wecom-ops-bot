@@ -35,7 +35,7 @@ DEFAULT_MODULES: list[ModuleProfile] = [
         name="xanole",
         tags=["实时告警", "告警规则", "告警延迟", "生效时间", "双机切换", "电量仪"],
         logs=["/opt/log/xanole.log", "/opt/log/xanole-*.log.gz"],
-        version_file="/opt/app/xanole/VERSION",
+        version_file="/opt/xbrother/xanole/VERSION",
         debug_apis=[
             "GET http://127.0.0.1:16880/debug/event_rules?name=<测点ID>",
             "GET http://127.0.0.1:16880/debug/pprof/heap",
@@ -75,7 +75,7 @@ DEFAULT_MODULES: list[ModuleProfile] = [
         name="xsisyphus",
         tags=["实时告警栏", "小铃铛", "告警位置", "实时告警", "活动告警", "告警展示"],
         logs=["/opt/log/xsisyphus.log", "/opt/log/xsisyphus-*.log.gz"],
-        version_file="/opt/app/xsisyphus/VERSION",
+        version_file="/opt/xbrother/xsisyphus/VERSION",
         upstream=["xanole", "xe_store", "xtwin-builder"],
         notes="实时告警栏与小铃铛展示服务，周期与 xe_store 对账，告警位置依赖 xtwin-builder / xtwin_mmkv",
     ),

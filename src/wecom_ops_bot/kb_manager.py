@@ -14,7 +14,7 @@ from typing import Iterable
 
 from docx import Document
 
-# 常见业务/现场模块名匹配规则（优先识别业务模块）
+# 常见共济/现场模块名匹配规则（优先识别业务模块）
 MODULE_PATTERN = re.compile(
     r"\b("
     r"xanole|xbroker(?:\.v2)?|xsouth_[a-z0-9_]+|xpm2|xmonitor|xalarm|xstore|xauth|xweb|"

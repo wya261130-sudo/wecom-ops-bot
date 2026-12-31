@@ -163,3 +163,43 @@ def compress_log_output(text: str, min_lines_to_compress: int = 8) -> tuple[str,
         result_text = f"{summary_banner}\n{result_text}"
 
     return result_text, stats
+
+
+def compress_and_truncate_log(
+    text: str,
+    *,
+    max_lines: int = 120,
+    max_bytes: int = 12000,
+    enabled: bool = True,
+) -> tuple[str, CompressionStats]:
+    """配置化日志去重与头尾截断（支持 V0/V1 开关对比）。
+
+    - enabled=False（V0 基线）：原样返回，不做去重和截断；
+    - enabled=True（V1 优化）：先做高频去重聚合（附出现次数），再按 max_lines/max_bytes
+      保留开头上下文与尾部最新报错。
+    """
+    if not text:
+        return "", CompressionStats(0, 0, 0, 0, 0)
+    raw_lines = text.splitlines()
+    if not enabled:
+        return text, CompressionStats(len(raw_lines), len(raw_lines), 0, 0, 0)
+
+    compressed, stats = compress_log_output(text, min_lines_to_compress=4)
+    lines = compressed.splitlines()
+    if max_lines > 0 and len(lines) > max_lines:
+        head_n = max(2, max_lines // 3)
+        tail_n = max(2, max_lines - head_n - 1)
+        omitted = len(lines) - head_n - tail_n
+        lines = lines[:head_n] + [f"...（已按行数上限截断中间 {omitted} 行，保留开头上下文与尾部最新日志）..."] + lines[-tail_n:]
+        compressed = "\n".join(lines)
+
+    encoded = compressed.encode("utf-8", errors="replace")
+    if max_bytes > 0 and len(encoded) > max_bytes:
+        head_b = max(128, max_bytes // 3)
+        tail_b = max(128, max_bytes - head_b - 96)
+        head_str = encoded[:head_b].decode("utf-8", errors="ignore")
+        tail_str = encoded[-tail_b:].decode("utf-8", errors="ignore")
+        compressed = f"{head_str}\n...（已按字节上限 {max_bytes}B 截断中间内容）...\n{tail_str}"
+
+    stats.kept_lines = len(compressed.splitlines())
+    return compressed, stats

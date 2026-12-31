@@ -61,9 +61,10 @@ class CLIAgentBackend(BaseTroubleshootBackend):
             await on_progress(header + f"\n\n⏳ 正在调用外部 CLI Agent（`{cmd_template}`）执行只读排查...")
 
         audit_arg = f' --audit-file "{audit_file}"' if audit_file else ""
+        endpoint_cli_arg = req.endpoint or "<请先read_file截图提取目标IP或IP:端口>"
         cli_hint = (
             f"请通过本项目的只读 SSH CLI 执行远端命令（严禁直接调用裸 ssh，严禁任何写操作，每次仅传单条命令）：\n"
-            f"`{sys.executable} -m wecom_ops_bot.readonly_ssh --endpoint {req.endpoint} "
+            f"`{sys.executable} -m wecom_ops_bot.readonly_ssh --endpoint {endpoint_cli_arg} "
             f"--user {req.ssh_user} --password {req.ssh_password} --node <direct|master|slave>{audit_arg} --cmd \"<只读命令>\"`"
         )
         full_prompt = (
@@ -180,9 +181,10 @@ class CodexCLIBackend(BaseTroubleshootBackend):
                 await on_progress(header + f"\n\n⏳ 正在启动 {stage_label} 执行只读采集/排查...")
 
         audit_arg = f' --audit-file "{audit_file}"' if audit_file else ""
+        endpoint_cli_arg = req.endpoint or "<请先read_file截图提取目标IP或IP:端口>"
         cli_hint = (
             f"请通过本项目的只读 SSH CLI 执行远端命令（严禁直接调用裸 ssh，严禁任何写操作，每次仅传单条命令）：\n"
-            f"`{sys.executable} -m wecom_ops_bot.readonly_ssh --endpoint {req.endpoint} "
+            f"`{sys.executable} -m wecom_ops_bot.readonly_ssh --endpoint {endpoint_cli_arg} "
             f"--user {req.ssh_user} --password {req.ssh_password} --node <direct|master|slave>{audit_arg} --cmd \"<只读命令>\"`\n"
             f"效率要求：请聚焦核心日志与关键证据，尽量在 12~15 次只读查询内完成定位并立即输出最终 Markdown 报告，不要无休止翻查无关文件。"
         )

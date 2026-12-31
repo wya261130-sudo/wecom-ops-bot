@@ -18,3 +18,4 @@ company_preset.json
 data_flows.json
 system_data_flows.md
 edges_all.jsonl
+ssh_credentials.json

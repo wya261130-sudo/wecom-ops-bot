@@ -77,14 +77,14 @@ class TestSessionTriggerAndArchive:
         )
         kb = HistoryKBManager(tmp_path)
         kb.reload()
-        return SessionManager(kb=kb, default_ssh_user="root", default_ssh_password="demo_ssh_pass")
+        return SessionManager(kb=kb, default_ssh_user="root", default_ssh_password="your_ssh_password")
 
     def test_exact_user_example_triggers_immediately(self, tmp_path: Path) -> None:
         mgr = self._make_manager(tmp_path)
         msg = (
             "@运维机器人\n"
             "环境信息：10.0.0.10:20010\n"
-            "ssh 信息：账号 root 密码 demo_ssh_pass\n"
+            "ssh 信息：账号 root 密码 your_ssh_password\n"
             "涉及模块：xanole\n"
             "问题：电量仪产生了告警\n"
             "需求：排查定位问题"
@@ -94,7 +94,7 @@ class TestSessionTriggerAndArchive:
         assert isinstance(payload, IssueRequest)
         assert payload.endpoint == "10.0.0.10:20010"
         assert payload.ssh_user == "root"
-        assert payload.ssh_password == "demo_ssh_pass"
+        assert payload.ssh_password == "your_ssh_password"
         assert payload.modules == ["xanole"]
         assert payload.modules_inferred is False
         assert payload.problem == "电量仪产生了告警"
@@ -104,7 +104,7 @@ class TestSessionTriggerAndArchive:
         mgr = self._make_manager(tmp_path)
         msg = (
             "环境信息：10.0.0.10:9401\n"
-            "ssh 信息：账号 root 密码 demo_ssh_pass\n"
+            "ssh 信息：账号 root 密码 your_ssh_password\n"
             "涉及模块：xanole\n"
             "问题：\n"
             "D4-L103B 电量仪产生误告警\n"
@@ -124,7 +124,7 @@ class TestSessionTriggerAndArchive:
         mgr = self._make_manager(tmp_path)
         msg = (
             "环境信息：10.0.0.10:11007\n"
-            "ssh 信息：账号 root 密码 demo_ssh_pass\n"
+            "ssh 信息：账号 root 密码 your_ssh_password\n"
             "涉及模块：xanole\n"
             "方案ID：EventRule-custom-9988\n"
             "问题：enable_plan 与 rules:list 不一致\n"
@@ -156,7 +156,7 @@ class TestSessionTriggerAndArchive:
         assert isinstance(payload2, IssueRequest)
         assert payload2.endpoint == "10.0.0.10:20010"
         assert payload2.ssh_user == "root"
-        assert payload2.ssh_password == "demo_ssh_pass"
+        assert payload2.ssh_password == "your_ssh_password"
         assert payload2.deploy_mode == "dual"
         assert "xanole" in payload2.modules
         assert payload2.modules_inferred is True
@@ -167,7 +167,7 @@ class TestSessionTriggerAndArchive:
 
         sop_file = tmp_path / "sop_checklist.md"
         sop_file.write_text(
-            "# SOP\n\n## 场景：xanole 告警异常\n- **关键词**：`xanole`, `告警`\n- **常用只读命令**：\n  - `cat /opt/app/xanole/VERSION`\n",
+            "# SOP\n\n## 场景：xanole 告警异常\n- **关键词**：`xanole`, `告警`\n- **常用只读命令**：\n  - `cat /opt/xbrother/xanole/VERSION`\n",
             encoding="utf-8",
         )
         sop = SOPManager(sop_file)
@@ -238,7 +238,7 @@ class TestSessionTriggerAndArchive:
         mgr = self._make_manager(tmp_path)
         first_msg = (
             "环境信息：10.0.0.10:9401\n"
-            "ssh 信息：账号 root 密码 demo_ssh_pass\n"
+            "ssh 信息：账号 root 密码 your_ssh_password\n"
             "涉及模块：xanole\n"
             "双机\n"
             "问题：D4-L103B 告警异常\n"
@@ -288,7 +288,7 @@ class TestBackendRegistryAndHotSwitch:
             wecom_ws_url="wss://openws.work.weixin.qq.com",
             wecom_heartbeat_interval=30,
             default_ssh_user="root",
-            default_ssh_password="demo_ssh_pass",
+            default_ssh_password="your_ssh_password",
             default_ssh_port=22,
             ssh_connect_timeout=10,
             ssh_command_timeout=20,
@@ -490,7 +490,7 @@ class TestLayer0LogCompressor:
                 "2026-12-07 10:00:08 WARN HA current status: standby",
                 "   ",
                 "panic: runtime error: index out of range [282]",
-                "    go.app.com/south-modules/xsouth_xbt_mqtt/session.go:620",
+                "    go.xbrother.com/south-modules/xsouth_xbt_mqtt/session.go:620",
             ]
         )
         compressed, stats = compress_log_output(raw)
@@ -528,7 +528,7 @@ class TestDocumentImportAndSOPExtraction:
         kb_dir.mkdir()
         sop_file = tmp_path / "sop_checklist.md"
         sop_file.write_text(
-            "# SOP\n\n## 场景：xanole 告警异常\n- **关键词**：`xanole`, `告警`\n- **常用只读命令**：\n  - `cat /opt/app/xanole/VERSION`\n",
+            "# SOP\n\n## 场景：xanole 告警异常\n- **关键词**：`xanole`, `告警`\n- **常用只读命令**：\n  - `cat /opt/xbrother/xanole/VERSION`\n",
             encoding="utf-8",
         )
         ext_doc = tmp_path / "外部导入_xanole规则失效.md"
@@ -1220,3 +1220,269 @@ def test_local_ls_does_not_return_stale_interim_reply(tmp_path: Path) -> None:
     final_rep = LocalLSBackend._read_latest_planner_reply(d, require_terminal=True)
     assert "能效总览实时功率单位显示auto" in final_rep
     assert LocalLSBackend._looks_like_interim_notice(final_rep) is False
+
+
+def test_relaxed_natural_language_and_image_endpoint_bypass(tmp_path: Path) -> None:
+    """验证口语化提问 + 截图内含环境信息 + 括号写 SSH 凭据自动识别并放行，同时不误伤纯闲聊。"""
+    from wecom_ops_bot.backends.base import build_troubleshoot_prompt
+    from wecom_ops_bot.image_ocr import _pick_best_endpoints
+
+    kb = HistoryKBManager(tmp_path)
+    mgr = SessionManager(kb=kb, context_file=tmp_path / "ctx_relaxed.json")
+
+    img1 = str(tmp_path / "env1.png")
+    img2 = str(tmp_path / "env2.png")
+
+    # 1. 真实用户原话：无模板标签、无纯文本 IP、带两张截图、括号写账号密码
+    user_msg = (
+        "@问题排查助手-远程版  [图片][图片]这个之前强行掉电过，有分区损坏，"
+        "已经修复把服务都拉起来了，但是连接视图和空间视图没有东西了，看日志没看出来啥。 "
+        "登录一台 应用服务器后台(root/your_ssh_password)，定位下原因。"
+    )
+    action, payload = mgr.handle_incoming("group:g1", user_msg, image_paths=[img1, img2])
+    assert action == "ready"
+    assert isinstance(payload, IssueRequest)
+    assert payload.endpoint == ""
+    assert payload.endpoint_from_image is True
+    assert payload.ssh_user == "root"
+    assert payload.ssh_password == "your_ssh_password"
+    assert "连接视图和空间视图没有东西了" in payload.problem
+    assert "[图片]" not in payload.problem
+    assert payload.requirement == "排查定位问题"
+    assert payload.image_paths == [img1, img2]
+
+    prompt = build_troubleshoot_prompt(payload, tmp_path, include_ssh_creds=True)
+    assert "待从附带截图自动识别" in prompt
+    assert "第一步务必调用 `read_file`" in prompt
+
+    # 2. 截图 OCR 提取唯一 IP -> 自动填充 endpoint；多个 IP -> 保留候选交由多模态 AI 看图挑选
+    act_single, req_single = mgr.handle_incoming(
+        "group:g2",
+        "@机器人 视图没有东西了，帮我定位下原因(root/your_ssh_password_2)",
+        image_paths=[img1],
+        ocr_endpoints=["10.0.0.10:20010"],
+    )
+    assert act_single == "ready" and isinstance(req_single, IssueRequest)
+    assert req_single.endpoint == "10.0.0.10:20010"
+    assert req_single.ssh_password == "your_ssh_password_2"
+
+    act_multi, req_multi = mgr.handle_incoming(
+        "group:g3",
+        "@机器人 登录一台应用服务器后台(root/your_ssh_password)，定位下原因",
+        image_paths=[img1, img2],
+        ocr_endpoints=["192.168.20.11", "192.168.20.12"],
+    )
+    assert act_multi == "ready" and isinstance(req_multi, IssueRequest)
+    assert req_multi.endpoint == ""
+    assert any("192.168.20.11" in n and "192.168.20.12" in n for n in req_multi.extra_notes)
+
+    # 3. 无图但自由文本含 IP + 口语化问题 + 排查意图 -> 直接放行
+    act_free, req_free = mgr.handle_incoming(
+        "group:g4",
+        "@机器人 10.0.0.10:10001 (root/your_ssh_password_2) 连接视图和空间视图没东西了，帮我定位下原因",
+    )
+    assert act_free == "ready" and isinstance(req_free, IssueRequest)
+    assert req_free.endpoint == "10.0.0.10:10001"
+    assert req_free.ssh_user == "root" and req_free.ssh_password == "your_ssh_password_2"
+
+    # 4. 纯闲聊不误触发
+    act_chat, _ = mgr.handle_incoming("group:g5", "@机器人 你好呀")
+    assert act_chat == "need_more_info"
+
+    # 5. OCR IP 筛选：过滤 127.0.0.1 / 0.0.0.0，优先带端口
+    assert _pick_best_endpoints("localhost 127.0.0.1 addr 10.0.0.10:10001 and 10.0.0.10 and 0.0.0.0") == [
+        "10.0.0.10:10001"
+    ]
+
+
+def test_ssh_credential_book_fallback_and_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 SSH 主凭据认证失败时自动逐一尝试本地密码本，并缓存成功凭据供后续免重试。"""
+    import json
+    import paramiko
+    from wecom_ops_bot.readonly_ssh import ReadOnlySSHClient
+
+    book = tmp_path / "ssh_credentials.json"
+    cache = tmp_path / "ssh_cred_cache.json"
+    book.write_text(
+        json.dumps(
+            {
+                "credentials": [
+                    {"user": "root", "password": "bad_password_1"},
+                    {"user": "ops", "password": "real_ok_password"},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    attempts: list[tuple[str, str]] = []
+
+    class FakeSSHClient:
+        def set_missing_host_key_policy(self, _policy: object) -> None:
+            pass
+
+        def connect(self, **kwargs: object) -> None:
+            u = str(kwargs.get("username", ""))
+            p = str(kwargs.get("password", ""))
+            attempts.append((u, p))
+            if (u, p) != ("ops", "real_ok_password"):
+                raise paramiko.AuthenticationException("auth failed")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(paramiko, "SSHClient", FakeSSHClient)
+
+    # 第 1 次连接：传入错误主密码 -> 自动尝试密码本 -> 命中 ("ops", "real_ok_password")
+    c1 = ReadOnlySSHClient(
+        "10.0.0.8:22",
+        username="root",
+        password="wrong_initial_password",
+        credentials_book_path=book,
+        credentials_cache_path=cache,
+    )
+    ssh_conn = c1._connect_with_fallback()
+    assert ssh_conn is not None
+    assert c1.username == "ops"
+    assert c1.password == "real_ok_password"
+    assert attempts == [
+        ("root", "wrong_initial_password"),
+        ("root", "bad_password_1"),
+        ("ops", "real_ok_password"),
+    ]
+    assert cache.exists()
+
+    # 第 2 次新建客户端连同一台机器（仍传旧默认密码）-> 直接命中缓存，1 次即连上
+    attempts.clear()
+    c2 = ReadOnlySSHClient(
+        "10.0.0.8:22",
+        username="root",
+        password="wrong_initial_password",
+        credentials_book_path=book,
+        credentials_cache_path=cache,
+    )
+    c2._connect_with_fallback()
+    assert attempts == [("ops", "real_ok_password")]
+
+
+def test_env_registry_filters_jump_host_and_records_real_machine(tmp_path: Path) -> None:
+    """验证排查完成后按登录识别的真实主机名/内网IP/项目打标入账，彻底过滤跳板机 10.0.0.10:xxx。"""
+    from wecom_ops_bot.env_registry import (
+        EnvRegistry,
+        extract_real_machine_identity,
+        format_env_tag_block,
+        is_jump_host_endpoint,
+    )
+
+    assert is_jump_host_endpoint("10.0.0.10:28477") is True
+    assert is_jump_host_endpoint("10.20.30.41:22") is False
+
+    pf_snapshot = (
+        "### [direct] 真实主机名\n```text\ndcim-app-01\n```\n\n"
+        "### [direct] 本机真实内网IP\n```text\n10.20.30.41 172.17.0.1 10.0.0.10\n```\n"
+    )
+    report_md = (
+        "## 结论与根因摘要\n"
+        "1. 归档标题：上证项目掉电后连接视图与空间视图空白\n"
+        "## 详细排查过程与证据\n"
+        "- 所属项目：上证项目\n"
+        "- 真实主机名：dcim-app-01\n"
+    )
+
+    ident = extract_real_machine_identity(
+        preflight_snapshot=pf_snapshot,
+        report_text=report_md,
+        problem="上证项目掉电后连接视图和空间视图没有东西了",
+        title="上证项目掉电后连接视图与空间视图空白",
+        endpoint="10.0.0.10:28477",
+        modules=["xtwin", "xhouse"],
+    )
+    assert ident.hostname == "dcim-app-01"
+    assert ident.real_ips == ["10.20.30.41"]
+    assert ident.project_name == "上证项目"
+    assert "10.0.0.10" not in ident.machine_key
+
+    tag_line = format_env_tag_block(ident, title="上证项目掉电后连接视图与空间视图空白")
+    assert "上证项目" in tag_line and "dcim-app-01" in tag_line and "10.20.30.41" in tag_line
+    assert "10.0.0.10" not in tag_line
+
+    reg = EnvRegistry(tmp_path / "env_registry.json")
+    reg.record_issue(ident, title="上证项目掉电后连接视图与空间视图空白", problem="掉电后视图空白", modules=["xtwin"])
+    raw_saved = (tmp_path / "env_registry.json").read_text(encoding="utf-8")
+    assert "10.0.0.10" not in raw_saved
+    assert "dcim-app-01" in raw_saved and "10.20.30.41" in raw_saved
+
+    listing = reg.format_registry_list("上证")
+    assert "上证项目" in listing and "dcim-app-01" in listing and "10.20.30.41" in listing
+
+
+def test_trailing_at_mention_command_matching(tmp_path: Path) -> None:
+    """验证末尾 @机器人（如 `下载文档@问题排查助手-远程版`）正确识别为指令，不误触追问，且不误伤密码和邮箱。"""
+    from wecom_ops_bot.session_manager import strip_at_mentions
+
+    assert strip_at_mentions("下载文档@问题排查助手-远程版") == "下载文档"
+    assert strip_at_mentions("下载文档 md @问题排查助手-远程版") == "下载文档 md"
+    assert strip_at_mentions("@问题排查助手-远程版 下载文档") == "下载文档"
+    assert strip_at_mentions("密码 your_ssh_password 邮箱 test@example.com") == "密码 your_ssh_password 邮箱 test@example.com"
+
+    kb = HistoryKBManager(tmp_path)
+    mgr = SessionManager(kb=kb, context_file=tmp_path / "ctx_at.json")
+    act0, req0 = mgr.handle_incoming("group:at1", "环境信息：10.0.0.1:22\n问题：告警异常\n需求：排查")
+    assert act0 == "ready" and isinstance(req0, IssueRequest)
+    mgr.record_completed("group:at1", req0, "## 结论\n测试报告")
+
+    act_dl, fmt = mgr.handle_incoming("group:at1", "下载文档@问题排查助手-远程版")
+    assert act_dl == "download_doc" and fmt == "docx"
+
+
+def test_fetch_and_resume_history_bind_download_doc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 /fetch(/featch) 与 /resume 回退历史会话时正确绑定 last_completed，且支持合写下载文档 md。"""
+    import asyncio
+    from dataclasses import replace
+    from unittest.mock import MagicMock
+    from wecom_ops_bot.app import OpsBotService
+    from wecom_ops_bot.config import AppConfig
+
+    (tmp_path / "kb").mkdir(exist_ok=True)
+    cfg = replace(
+        AppConfig.from_env(None),
+        history_kb_dir=tmp_path / "kb",
+        kb_mode="local",
+        agent_backend="dry_run",
+    )
+    svc = OpsBotService(cfg, project_root=tmp_path)
+
+    fake_ls = MagicMock()
+    fake_ls.resolve_conv_id.side_effect = lambda p: "fadeeb0e-1111-2222-3333-444455556666" if p == "fadeeb0e" else ""
+    fake_ls.read_conversation_report.return_value = (
+        "## 结论与根因摘要\n"
+        "1. 归档标题：策略导出缺失与点表错位排查\n"
+        "2. 结论：已定位。\n"
+    )
+    monkeypatch.setattr(svc.registry, "get_local_ls_backend", lambda: fake_ls)
+
+    # 1. /resume 在 session_context.json 里完全没有该 ID 时，自动回退从历史会话记录接管
+    reply_hist = svc._handle_control_command("single:u_test2", "/resume fadeeb0e")
+    assert reply_hist is not None and "已从历史会话记录接管" in reply_hist and "fadeeb0e" in reply_hist
+
+    # 2. /featch 拼写容错 & /fetch 挂载后直接支持下载对应报告
+    reply1 = svc._handle_control_command("single:u_test", "/featch fadeeb0e")
+    assert reply1 is not None and "已拉取并绑定会话 `fadeeb0e`" in reply1
+    title, md_path, md_text = svc.sessions.get_last_detail_report("single:u_test")
+    assert md_path is not None and md_path.exists()
+    assert "策略导出缺失与点表错位排查" in md_text
+
+    # 3. 合写 `/resume fadeeb0e 下载文档 md` 和 `/fetch fadeeb0e\n下载文档 md` 直接一步下载 md
+    outputs: list[str] = []
+
+    async def fake_send(text: str, finish: bool) -> None:
+        if finish:
+            outputs.append(text)
+
+    asyncio.run(svc.process_message("single:u_test3", "/resume fadeeb0e 下载文档 md", send_stream=fake_send))
+    assert any("离线完整报告文档已生成" in o and ".md" in o for o in outputs)
+
+    outputs.clear()
+    asyncio.run(svc.process_message("single:u_test4", "/fetch fadeeb0e\n下载文档 md", send_stream=fake_send))
+    assert any("离线完整报告文档已生成" in o and ".md" in o for o in outputs)

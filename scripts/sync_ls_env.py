@@ -19,8 +19,9 @@ def main() -> None:
 
     addr = os.getenv("ANTIGRAVITY_LS_ADDRESS", "").strip()
     csrf = os.getenv("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    root_dir = Path(__file__).resolve().parents[1]
     if addr and csrf:
-        runtime_file = Path(__file__).resolve().parents[1] / "ls_runtime.json"
+        runtime_file = root_dir / "ls_runtime.json"
         # 若地址与令牌未变化则跳过写盘，避免 PreInvocation 高频触发产生多余 IO
         unchanged = False
         if runtime_file.exists():
@@ -44,6 +45,14 @@ def main() -> None:
                 tmp.replace(runtime_file)
             except OSError:
                 pass
+    else:
+        try:
+            log_file = root_dir / "logs" / "hook_sync.log"
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} hook fired without LS env (addr={bool(addr)}, csrf={bool(csrf)})\n")
+        except OSError:
+            pass
 
     # 按官方 Hook 契约输出空 JSON 对象
     print("{}")

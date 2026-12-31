@@ -196,9 +196,10 @@ class LocalLSBackend(BaseTroubleshootBackend):
                 f"\n- **多级跳转已开放（`{req.deploy_mode}` 模式，最多 3 跳）**：如需经入口机继续跳转到子机/容器/Pod，可附加 "
                 f'`--hops "<跳1>,<跳2>"`（支持 SSH 主机/IP、`docker:<容器名>`、`k8s:<ns>/<pod>`，如 `--hops "master,docker:xanole"` 或 `--hops "172.19.49.11,172.19.49.12"`）。'
             )
+        endpoint_cli_arg = req.endpoint or "<请先read_file截图提取目标IP或IP:端口>"
         cli_hint = (
             f"请通过本项目的只读 SSH CLI 执行远端命令（严禁直接调用裸 ssh，严禁任何写操作，每次仅传单条命令，务必保留 `--audit-file`、`--deploy-mode` 与 `--max-calls` 参数）：\n"
-            f"`{ssh_cli_prefix} --endpoint {req.endpoint} "
+            f"`{ssh_cli_prefix} --endpoint {endpoint_cli_arg} "
             f"--user {req.ssh_user} --password {req.ssh_password} --node <direct|master|slave>{deploy_arg}{audit_arg}{max_calls_arg} --cmd \"<只读命令>\"`\n"
             f"- 提示：命令允许 `2>/dev/null`；若 SQL/正则包含复杂单双引号或管道（在 Windows PowerShell 下易被转义吃引号），请改用 `--cmd-b64 <UTF-8 Base64>` 传参，零转义报错。"
             f"{hops_hint}"

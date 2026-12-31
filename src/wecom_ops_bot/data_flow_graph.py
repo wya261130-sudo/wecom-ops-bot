@@ -154,14 +154,44 @@ class DataFlowGraph:
                 break
         return out
 
+    @staticmethod
+    def needs_upstream_bisection(
+        problem: str,
+        modules: list[str],
+        deploy_mode: str = "single",
+        preflight_snapshot: str = "",
+    ) -> bool:
+        """自动判断当前问题是否需要沿上下游有向链路做二分定位。
+
+        触发条件（满足任一即自动注入精简二分图）：
+        1. 现象属于典型跨模块/链路症状（数据不更新、告警不同步/未恢复、位置错位、视图空白、主备切换、掉电恢复等）；
+        2. 涉及 2 个及以上模块，或为双机/多机/容器集群环境；
+        3. 首轮预检已执行但当前模块未出现直接 FATAL/panic 崩溃（提示问题可能在上游/依赖层）。
+        """
+        cross_module_re = re.compile(
+            r"(不更新|没更新|未更新|卡住|延迟|滞后|同步|不一致|错位|旧位置|未恢复|没恢复|不恢复|"
+            r"不推送|未推送|没东西|没有东西|空白|缺失|断流|中断|双机|主备|切换|掉电|级联|上游|下游|链路)"
+        )
+        if cross_module_re.search(problem or ""):
+            return True
+        if len(modules or []) >= 2 or deploy_mode in {"dual", "multi", "cluster"}:
+            return True
+        if preflight_snapshot:
+            # 预检中若直接出现了 FATAL / panic 堆栈，优先盯死当前模块本身，不必首轮塞上下游图
+            has_direct_crash = bool(re.search(r"\b(FATAL|panic:)\b", preflight_snapshot))
+            if not has_direct_crash:
+                return True
+        return False
+
     def format_prompt_hint(
         self,
         modules: list[str],
         problem: str = "",
         deploy_mode: str = "single",
-        max_chars: int = 2800,
+        max_chars: int = 950,
+        preflight_snapshot: str = "",
     ) -> str:
-        """按本次排查涉及的模块与问题描述，生成精简、高密度的局部有向链路与二分排查提示。"""
+        """自动判别并生成高密度、防发散的局部有向链路与二分排查提示。"""
         if not self.is_loaded:
             return ""
 
@@ -170,57 +200,49 @@ class DataFlowGraph:
             rm = self.resolve_module_name(m)
             if rm and rm not in resolved_mods:
                 resolved_mods.append(rm)
-        # 若用户未写模块名，也尝试从问题描述中直接提取已登记模块名
         if not resolved_mods and problem:
             low_p = problem.lower()
             for name in self._modules:
                 if name.lower() in low_p or name.lower().replace("-", "_") in low_p:
                     resolved_mods.append(name)
 
-        selected_flows = self._select_flows(resolved_mods, problem, deploy_mode, top_k=2)
+        # 自动门控：明确为单模块直接崩溃/简单查询时，不硬塞上下游图，仅留按需查阅入口
+        if not self.needs_upstream_bisection(problem, resolved_mods, deploy_mode, preflight_snapshot):
+            return (
+                "## 上下游数据链路（按需查阅）\n"
+                "当前倾向单模块直接定位；若排查中发现当前模块无直接报错或属于下游被动症状，可随时 `read_file` 项目根目录 `data_flows.json` 沿上下游追查第一故障源。"
+            )
+
+        selected_flows = self._select_flows(resolved_mods, problem, deploy_mode, top_k=1)
         if not resolved_mods and not selected_flows:
             return ""
 
         parts: list[str] = [
-            "## 系统有向数据链路与只读二分排查指南（基于真实源码扫描，按本次问题自动裁剪）",
-            "请优先按下列**有向数据链路**和**二分观测点**逐段排查，先用 Debug 只读接口/关键表验证中间节点，避免盲翻无关日志：",
+            "## 跨模块根因二分定位图（按需自动激活，严禁顺带扫描无异常旁支）",
+            "仅当当前模块无直接报错或日志指向依赖层时，按以下主线二分检查点向上游追查**第一故障源**；拿到根因铁证立即收敛：",
         ]
 
         if selected_flows:
-            parts.append("\n### 相关核心业务主线与二分排查点")
-            for flow in selected_flows:
-                parts.append(f"- **{flow.get('name')}**")
-                for chain in (flow.get("compact_chains") or [])[:3]:
-                    parts.append(f"  - 链路：`{chain}`")
-                for cp in (flow.get("bisection_checkpoints") or [])[:3]:
-                    parts.append(f"  - 二分排查：{cp}")
+            flow = selected_flows[0]
+            parts.append(f"- **主线**：{flow.get('name')}")
+            for chain in (flow.get("compact_chains") or [])[:2]:
+                parts.append(f"  - 链路：`{chain}`")
+            for cp in (flow.get("bisection_checkpoints") or [])[:3]:
+                parts.append(f"  - 二分检查点：{cp}")
 
         if resolved_mods:
-            parts.append("\n### 命中模块关键只读排障资产与跨仓边界")
-            for mname in resolved_mods[:3]:
+            for mname in resolved_mods[:2]:
                 m = self._modules[mname]
-                parts.append(f"- **`{mname}`**：{m.get('responsibility', '')[:120]}")
-                if m.get("debug_ports") or m.get("debug_endpoints"):
-                    eps = m.get("debug_endpoints")
-                    ep_str = "；".join(str(x) for x in eps[:3]) if isinstance(eps, list) else str(eps or "")
-                    parts.append(f"  - Debug/只读入口：{m.get('debug_ports', '')} {ep_str}".strip())
-                if m.get("core_storage"):
-                    parts.append(f"  - 核心存储：{str(m['core_storage'])[:160]}")
-                if m.get("ha_sync_summary"):
-                    parts.append(f"  - 主备/缓存同步：{str(m['ha_sync_summary'])[:150]}")
-                if m.get("error_keywords"):
-                    kws = m["error_keywords"]
-                    kw_str = "、".join(str(x) for x in kws[:5]) if isinstance(kws, list) else str(kws)
-                    parts.append(f"  - 高危日志关键字：{kw_str[:140]}")
-                edges = self._select_module_edges(mname, limit=3)
+                eps = m.get("debug_endpoints")
+                ep_str = "；".join(str(x) for x in eps[:2]) if isinstance(eps, list) else str(eps or "")
+                port_ep = f"{m.get('debug_ports', '')} {ep_str}".strip()
+                if port_ep:
+                    parts.append(f"- **`{mname}` 只读 Debug**：{port_ep[:160]}")
+                edges = self._select_module_edges(mname, limit=2)
                 for e in edges:
-                    anchor = e.get("from_anchor") or e.get("to_anchor") or ""
-                    parts.append(
-                        f"  - 关键边：`{e.get('from')}` --[{e.get('protocol')}: `{e.get('carrier')}`]--> `{e.get('to')}`"
-                        + (f"（源码：`{anchor}`）" if anchor else "")
-                    )
+                    parts.append(f"  - 依赖边：`{e.get('from')}` --[{e.get('protocol')}: `{e.get('carrier')}`]--> `{e.get('to')}`")
 
         text = "\n".join(parts).strip()
         if len(text) > max_chars:
-            text = text[:max_chars].rstrip() + "\n...（已按上下文预算截断）"
+            text = text[:max_chars].rstrip() + "\n...（如需完整链路请 read_file data_flows.json）"
         return text

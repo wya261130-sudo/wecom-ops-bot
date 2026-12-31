@@ -107,6 +107,22 @@ def build_preflight_plan(
     for node in nodes:
         probes.append(
             PreflightProbe(
+                label="真实主机名",
+                node=node,
+                command="hostname",
+                max_chars=120,
+            )
+        )
+        probes.append(
+            PreflightProbe(
+                label="本机真实内网IP",
+                node=node,
+                command="hostname -I",
+                max_chars=240,
+            )
+        )
+        probes.append(
+            PreflightProbe(
                 label="磁盘空间",
                 node=node,
                 command="df -h / /opt",

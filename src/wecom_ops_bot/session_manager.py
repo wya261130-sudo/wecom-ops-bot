@@ -6,7 +6,7 @@
 3. 需求（明确为排查/定位问题，如 需求：排查定位问题）
 
 可选项与自动补全：
-- ssh 信息：未填时默认使用配置的 root / demo_ssh_pass
+- ssh 信息：未填时默认使用配置的 root / your_ssh_password
 - 涉及模块：可空，为空时结合历史问题处理记录自动推断
 - 涉及设备或测点：可空
 - 主备模式：默认 single；若提及双机/主备则设为 dual（ssh master / ssh slave）
@@ -40,8 +40,10 @@ def detect_deploy_mode(text: str, current: DeployMode = "single") -> DeployMode:
         return "dual"
     return current
 
-# 剥离企微群聊中的 @机器人 前缀
+# 剥离企微群聊中的 @机器人（支持开头 @xxx，以及任意位置的中文机器人名 @问题排查助手-远程版，绝不误伤密码 your_ssh_password 或邮箱）
 AT_PREFIX_RE = re.compile(r"^(?:@\S+\s*)+")
+AT_CN_BOT_RE = re.compile(r"@[\u4e00-\u9fff][^\s，。,;；!?！？]*")
+AT_TRAILING_RE = re.compile(r"(?:\s+@[^\s@]+)+$")
 # IP 或 IP:Port 匹配
 ENDPOINT_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b")
 # 测点 ID 典型模式（如 0_4171_1_1_0）
@@ -49,8 +51,13 @@ POINT_ID_RE = re.compile(r"\b\d+_\d+(?:_\d+){1,4}\b")
 
 # 触发只读排查/查询意图关键词（用于未显式写“需求：”时的自动补全）
 TROUBLESHOOT_INTENT_RE = re.compile(
-    r"(排查|定位|分析|查一下|查询|列出|列出来|统计|导出|汇总|核对|整理|确认|看看|故障|异常|报错|告警)"
+    r"(排查|定位|分析|查一下|查下|查询|列出|列出来|统计|导出|汇总|核对|整理|确认|看看|看下|"
+    r"原因|为啥|为什么|怎么回事|故障|异常|报错|告警|没有东西|没东西|打不开|不更新|失败|连不上|掉电|损坏|重启|卡死|超时)"
 )
+IMAGE_PLACEHOLDER_RE = re.compile(r"(?:\[图片\]|\[image\])", re.IGNORECASE)
+_PATH_PREFIX_BLACKLIST = {
+    "http", "https", "ftp", "ssh", "opt", "var", "etc", "usr", "home", "tmp", "log", "logs", "bin", "dev", "proc",
+}
 ARCHIVE_CONFIRM_RE = re.compile(r"^(?:确认归档|确认入库|保存文档|归档|入库|保存报告)(?:\s+(.+?))?[!！。.\s]*$")
 ARCHIVE_APPEND_RE = re.compile(r"^(?:追加归档|追加|合并归档)[!！。.\s]*$")
 ARCHIVE_NEW_RE = re.compile(r"^(?:新建归档|强制新建|独立归档)[!！。.\s]*$")
@@ -109,10 +116,12 @@ class IssueRequest:
     previous_qa_history: list[str] = field(default_factory=list)
     preflight_snapshot: str = ""
     image_paths: list[str] = field(default_factory=list)
+    endpoint_from_image: bool = False
 
     def missing_required_fields(self) -> list[str]:
         missing: list[str] = []
-        if not self.endpoint:
+        # 放宽策略：若文字未直接给 IP，但用户已附带截图且描述了问题与排查意图，放行交由后台 AI 自动识图提取环境信息
+        if not self.endpoint and not self.image_paths:
             missing.append("环境信息")
         if not self.problem:
             missing.append("问题")
@@ -186,7 +195,43 @@ class SessionState:
 
 
 def strip_at_mentions(text: str) -> str:
-    return AT_PREFIX_RE.sub("", text.strip()).strip()
+    cleaned = AT_PREFIX_RE.sub("", text.strip()).strip()
+    cleaned = AT_CN_BOT_RE.sub("", cleaned).strip()
+    cleaned = AT_TRAILING_RE.sub("", cleaned).strip()
+    cleaned = IMAGE_PLACEHOLDER_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _extract_inline_ssh_credentials(text: str) -> tuple[str, str]:
+    """从自然语言自由文本中安全提取 SSH 凭据，如 `(root/your_ssh_password)`、`账号 root 密码 xxx`。"""
+    if not text:
+        return "", ""
+    # 1. 优先匹配显式 账号/用户 + 密码
+    u_match = re.search(r"(?:账号|用户|用户名|user)\s*[:：=]?\s*([A-Za-z_][A-Za-z0-9_.-]{1,24})", text, re.IGNORECASE)
+    p_match = re.search(r"(?:密码|口令|pass|password)\s*[:：=]?\s*([^\s/，。,;；)）\]】]+)", text, re.IGNORECASE)
+    if u_match and p_match:
+        return u_match.group(1).strip(), p_match.group(1).strip()
+
+    # 2. 匹配括号内的 user/pass（如 `(root/your_ssh_password)` 或 `（root / your_ssh_password）`）
+    paren_match = re.search(
+        r"[(\[（【]\s*([A-Za-z_][A-Za-z0-9_.-]{1,24})\s*/\s*([^\s/，。,;；)）\]】]{3,40})\s*[)\]）】]",
+        text,
+    )
+    if paren_match:
+        u, p = paren_match.group(1).strip(), paren_match.group(2).strip()
+        if u.lower() not in _PATH_PREFIX_BLACKLIST:
+            return u, p
+
+    # 3. 匹配常见运维账号直接斜杠写法（如 `root/your_ssh_password`）
+    common_match = re.search(
+        r"(?<![A-Za-z0-9_/.-])(root|admin|ops|ubuntu|centos|xbrother)\s*/\s*([^\s/，。,;；)）\]】]{4,40})",
+        text,
+        re.IGNORECASE,
+    )
+    if common_match:
+        return common_match.group(1).strip(), common_match.group(2).strip()
+
+    return "", ""
 
 
 def _extract_labeled_fields(text: str) -> tuple[dict[str, str], list[str]]:
@@ -249,7 +294,7 @@ def _extract_labeled_fields(text: str) -> tuple[dict[str, str], list[str]]:
 
 
 def _parse_ssh_credentials(ssh_text: str) -> tuple[str, str]:
-    """解析 `账号 root 密码 demo_ssh_pass` 或 `root / demo_ssh_pass`。"""
+    """解析 `账号 root 密码 your_ssh_password` 或 `root / your_ssh_password`。"""
     user = ""
     password = ""
     u_match = re.search(r"(?:账号|用户|用户名|user)\s*[:：=]?\s*([^\s/]+)", ssh_text, re.IGNORECASE)
@@ -316,7 +361,7 @@ class SessionManager:
         self,
         kb: HistoryKBManager,
         default_ssh_user: str = "root",
-        default_ssh_password: str = "",
+        default_ssh_password: str = "your_ssh_password",
         session_ttl_seconds: int = 3600,
         followup_ttl_seconds: int = 86400,
         context_file: Path | None = None,
@@ -790,6 +835,7 @@ class SessionManager:
         raw_text: str,
         image_paths: list[str] | None = None,
         quoted_text: str = "",
+        ocr_endpoints: list[str] | None = None,
     ) -> tuple[str, IssueRequest | str]:
         """解析消息并返回动作类型：
         - ("reset", message)
@@ -1036,21 +1082,39 @@ class SessionManager:
             if note not in draft.extra_notes:
                 draft.extra_notes.append(note)
 
-        # 1. 环境信息
+        # 1. 环境信息（文字显式 > 自由文本 IP > 截图 OCR 单一候选 > 交由多模态 AI 看图识别）
         if "endpoint" in labeled:
             ep_match = ENDPOINT_RE.search(labeled["endpoint"])
             draft.endpoint = ep_match.group(0) if ep_match else labeled["endpoint"]
+            draft.endpoint_from_image = False
         elif not draft.endpoint:
             ep_match = ENDPOINT_RE.search(text)
             if ep_match:
                 draft.endpoint = ep_match.group(0)
+                draft.endpoint_from_image = False
+            elif ocr_endpoints:
+                if len(ocr_endpoints) == 1:
+                    draft.endpoint = ocr_endpoints[0]
+                    draft.endpoint_from_image = True
+                else:
+                    # 截图包含多台主机 IP（如集群/应用与DB并列），保留全部候选交由多模态 AI 看图精准挑选
+                    ocr_note = f"截图离线OCR候选地址（请结合截图核对目标机器）：{', '.join(ocr_endpoints[:8])}"
+                    if ocr_note not in draft.extra_notes:
+                        draft.extra_notes.append(ocr_note)
+                    draft.endpoint_from_image = True
 
-        # 2. SSH 信息
+        # 2. SSH 信息（支持 `ssh:` 标签，也支持自由文本中的 `(root/xxx)`、`账号 root 密码 xxx`）
         if "ssh" in labeled:
             u, p = _parse_ssh_credentials(labeled["ssh"])
             if u:
                 draft.ssh_user = u
             if p:
+                draft.ssh_password = p
+        elif not draft.ssh_user or not draft.ssh_password:
+            u, p = _extract_inline_ssh_credentials(text)
+            if u and not draft.ssh_user:
+                draft.ssh_user = u
+            if p and not draft.ssh_password:
                 draft.ssh_password = p
 
         # 3. 部署形态（双机 / 多机 / 容器化集群 自动开放多级只读跳转）
@@ -1073,17 +1137,33 @@ class SessionManager:
             if pt:
                 draft.device_or_point = pt.group(0)
 
-        # 6. 问题描述
+        # 6. 问题描述（放宽：未写 `问题：` 标签时，若具备自然语言故障描述与排查语境/截图/环境信息，自动提取）
         if "problem" in labeled:
             draft.problem = labeled["problem"]
+        elif not draft.problem and text:
+            # 去掉已识别的标签行，提取自由文本正文
+            free_lines = [ln.strip() for ln in extra_notes if ln.strip()]
+            free_text = " ".join(free_lines).strip() if free_lines else text
+            # 过滤纯指令/极短闲聊（如“你好”、“192.168.1.1”）
+            cleaned_for_check = ENDPOINT_RE.sub("", free_text)
+            cleaned_for_check = re.sub(r"[\s，。！？!?,.;；:：()（）\[\]【】/\\_-]+", "", cleaned_for_check)
+            has_context_signal = bool(
+                draft.image_paths
+                or draft.endpoint
+                or draft.ssh_user
+                or TROUBLESHOOT_INTENT_RE.search(free_text)
+            )
+            if len(cleaned_for_check) >= 6 and has_context_signal:
+                draft.problem = free_text[:600]
 
-        # 7. 需求
+        # 7. 需求（放宽：自然语言命中排查/定位/原因/异常等意图即自动补全）
         if "requirement" in labeled:
             draft.requirement = labeled["requirement"]
         elif not draft.requirement and TROUBLESHOOT_INTENT_RE.search(text):
-            # 如果用户在同一条里已经给了结构化字段且明确说了排查/定位，可识别意图
-            if "排查" in text or "定位" in text:
-                draft.requirement = "排查定位问题"
+            draft.requirement = "排查定位问题"
+
+        if not draft.endpoint and draft.image_paths:
+            draft.endpoint_from_image = True
 
         # 校验必填项
         if not draft.is_ready():

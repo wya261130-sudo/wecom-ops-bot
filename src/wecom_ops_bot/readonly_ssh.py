@@ -24,6 +24,7 @@ from typing import Literal
 import paramiko
 
 from wecom_ops_bot.audit_log import AuditEntry, append_audit_entry, load_audit_entries
+from wecom_ops_bot.ssh_credentials import build_credential_candidates, save_cached_credential
 from wecom_ops_bot.log_compressor import compress_log_output
 
 NodeTarget = Literal["direct", "master", "slave"]
@@ -1023,7 +1024,7 @@ class ReadOnlySSHClient:
         self,
         endpoint: str,
         username: str = "root",
-        password: str = "",
+        password: str = "your_ssh_password",
         default_port: int = 22,
         connect_timeout: int = 10,
         command_timeout: int = 60,
@@ -1031,6 +1032,8 @@ class ReadOnlySSHClient:
         audit_file: Path | str | None = None,
         max_calls: int | None = None,
         deploy_mode: DeployMode = "single",
+        credentials_book_path: Path | str | None = None,
+        credentials_cache_path: Path | str | None = None,
     ) -> None:
         self.endpoint = endpoint
         self.host, self.port = parse_host_port(endpoint, default_port=default_port)
@@ -1041,6 +1044,8 @@ class ReadOnlySSHClient:
         self.max_output_chars = max_output_chars
         self.audit_file = audit_file or os.getenv("OPS_BOT_AUDIT_FILE", "").strip() or None
         self.deploy_mode: DeployMode = deploy_mode
+        self.credentials_book_path = Path(credentials_book_path) if credentials_book_path else None
+        self.credentials_cache_path = Path(credentials_cache_path) if credentials_cache_path else None
         if max_calls is not None:
             self.max_calls = max_calls
         else:
@@ -1088,6 +1093,62 @@ class ReadOnlySSHClient:
             deploy_mode=self.deploy_mode,
         )
 
+    def _connect_with_fallback(self) -> paramiko.SSHClient:
+        """连接远端 SSH；若认证失败则自动按本地密码本逐一尝试，成功后缓存凭据供同环境复用。"""
+        ep_key = f"{self.host}:{self.port}"
+        candidates = build_credential_candidates(
+            endpoint=ep_key,
+            primary_user=self.username,
+            primary_password=self.password,
+            book_path=self.credentials_book_path,
+            cache_path=self.credentials_cache_path,
+        )
+        last_auth_err: Exception | None = None
+        for idx, cred in enumerate(candidates):
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            try:
+                client.connect(
+                    hostname=self.host,
+                    port=self.port,
+                    username=cred.user,
+                    password=cred.password,
+                    timeout=self.connect_timeout,
+                    banner_timeout=self.connect_timeout,
+                    auth_timeout=self.connect_timeout,
+                    look_for_keys=False,
+                    allow_agent=False,
+                )
+                self.username = cred.user
+                self.password = cred.password
+                if cred.note != "cache":
+                    save_cached_credential(
+                        ep_key,
+                        cred.user,
+                        cred.password,
+                        cache_path=self.credentials_cache_path,
+                    )
+                return client
+            except paramiko.AuthenticationException as exc:
+                last_auth_err = exc
+                try:
+                    client.close()
+                except Exception:
+                    pass
+                continue
+            except Exception:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+                raise
+
+        tried_users = ", ".join(dict.fromkeys(c.user for c in candidates))
+        raise paramiko.AuthenticationException(
+            f"SSH 认证失败（已依次尝试主凭据及本地密码本共 {len(candidates)} 组凭据，涉及账号：{tried_users}，均未通过）。"
+            f"请核对账号密码或补充本地 `ssh_credentials.json`。"
+        ) from last_auth_err
+
     def execute(
         self,
         command: str,
@@ -1124,20 +1185,9 @@ class ReadOnlySSHClient:
             )
             raise
 
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        client: paramiko.SSHClient | None = None
         try:
-            client.connect(
-                hostname=self.host,
-                port=self.port,
-                username=self.username,
-                password=self.password,
-                timeout=self.connect_timeout,
-                banner_timeout=self.connect_timeout,
-                auth_timeout=self.connect_timeout,
-                look_for_keys=False,
-                allow_agent=False,
-            )
+            client = self._connect_with_fallback()
             eff_timeout = effective_command_timeout(
                 validated, self.command_timeout, allow_controlled_write=allow_controlled_write
             )
@@ -1217,7 +1267,8 @@ class ReadOnlySSHClient:
             self._record_audit(node=route_label, command=validated, status="ERROR", reason=str(exc))
             raise
         finally:
-            client.close()
+            if client is not None:
+                client.close()
 
 
 def build_budget_notice(used_calls: int, max_calls: int, remaining_calls: int) -> str:
@@ -1247,7 +1298,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="只读 SSH 安全执行工具")
     parser.add_argument("--endpoint", required=True, help="目标地址，如 10.0.0.10:20010")
     parser.add_argument("--user", default="root", help="SSH 用户名，默认 root")
-    parser.add_argument("--password", default="", help="SSH 密码")
+    parser.add_argument("--password", default="your_ssh_password", help="SSH 密码")
     parser.add_argument("--node", choices=["direct", "master", "slave"], default="direct")
     parser.add_argument(
         "--deploy-mode",

@@ -28,6 +28,12 @@ from wecom_ops_bot.audit_log import (
 )
 from wecom_ops_bot.backends.registry import BackendRegistry
 from wecom_ops_bot.config import AppConfig
+from wecom_ops_bot.env_registry import (
+    EnvRegistry,
+    extract_real_machine_identity,
+    format_env_tag_block,
+    is_jump_host_endpoint,
+)
 from wecom_ops_bot.eval_metrics import build_metrics_dashboard_markdown
 from wecom_ops_bot.import_docs import format_import_summary, import_documents
 from wecom_ops_bot.kb_manager import HistoryKBManager
@@ -42,13 +48,16 @@ from wecom_ops_bot.readonly_ssh import (
     parse_safe_write_dirs,
     validate_controlled_write_command,
 )
+from wecom_ops_bot.reliability import IdempotencyStore, make_idempotency_key
 from wecom_ops_bot.report_formatter import (
     export_markdown_to_docx,
     extract_archive_title,
     format_wecom_brief_reply,
     save_detail_report,
 )
+from wecom_ops_bot.image_ocr import extract_env_from_images
 from wecom_ops_bot.session_manager import (
+    ENDPOINT_RE,
     IssueRequest,
     PendingExec,
     SessionManager,
@@ -128,6 +137,7 @@ def build_help_markdown() -> str:
         "- **运行中控制**：`/stop`（停止）｜ `/hint <线索>`（不中断引导）｜ `/steer <方向>`（立刻转向）\n"
         "- **报告与归档**：`查看详情` / `/detail` ｜ `下载文档 [docx|md]` ｜ `确认归档 [标题]` ｜ `追加归档` / `新建归档` / `取消归档`\n"
         "- **知识库管理**：`查看已归档` / `/kb [关键词]` ｜ `查看归档 <编号>` ｜ `下载归档 <编号>` ｜ `/import [路径]`\n"
+        "- **真实环境台账**：`/env [关键词]`（按项目/真实主机名/真实内网IP查历史问题标记，自动过滤跳板机）\n"
         "- **模块标签目录**：`/mod` ｜ `/mod show <模块>` ｜ `/mod tag <标签>` ｜ `/mod match <描述>` ｜ `/mod set <模块> <字段> +<值>` ｜ `/mod add` / `/mod del` / `/mod help`\n"
         "- **系统与运维**：`/help`（或 `帮助`/`指令`）｜ `/status` ｜ `/use <后端>` ｜ `/model <模型>` ｜ `/reload` ｜ `/fetch <会话ID前8位>` ｜ `/metrics`\n"
         "- **受控运维执行（需人工二次确认，仅限安全目录 `/tmp`、`/opt/data/backup`）**：`/exec <命令（可多行）>` → 核对后回复 `确认执行 <确认码>` 放行 ｜ `取消执行` 放弃（支持 `mkdir`/`chown`/`su - <用户> -c ...`/`gs_dump`/`mysqldump`/`pg_dump`/`tar`）"
@@ -182,6 +192,7 @@ class OpsBotService:
 
         self.sop_manager = SOPManager(project_root / "sop_checklist.md")
         self.module_catalog = ModuleCatalog(project_root / "module_catalog.json")
+        self.env_registry = EnvRegistry(project_root / "logs" / "env_registry.json")
         self.sessions = SessionManager(
             kb=self.kb,
             default_ssh_user=config.default_ssh_user,
@@ -192,6 +203,7 @@ class OpsBotService:
         )
         self.registry = BackendRegistry(config=config, project_root=project_root)
         self.pending_store = PendingTaskStore(project_root / "pending_tasks.json")
+        self.push_idempotency = IdempotencyStore(ttl_seconds=600.0)
         self._active_recovery_ids: set[str] = set()
         self._running_controls: dict[str, RunningTaskControl] = {}
         self._concurrency_sem = asyncio.Semaphore(config.max_concurrent_tasks)
@@ -249,6 +261,70 @@ class OpsBotService:
             )
 
         return None
+
+    @staticmethod
+    def _parse_id_and_chained_download(raw_arg: str) -> tuple[str, str]:
+        """解析 `/resume fadeeb0e 下载文档 md` 或 `/fetch fadeeb0e\\n下载文档 md`，
+        返回 (selector_id, chained_download_fmt)，若无顺带下载则 fmt 为空字符串。
+        """
+        cleaned = (raw_arg or "").strip()
+        if not cleaned:
+            return "", ""
+        tokens = cleaned.split()
+        target_id = tokens[0].strip()
+        rest = cleaned[len(target_id) :].strip()
+        if not rest:
+            return target_id, ""
+        m = re.match(
+            r"^(?:下载文档|导出文档|发文档|下载报告|导出报告|离线文档|/doc)(?:\s+(md|docx))?[!！。.\s]*$",
+            rest,
+            re.IGNORECASE,
+        )
+        if m:
+            return target_id, (m.group(1) or "docx").lower()
+        return target_id, ""
+
+    def _attach_fetched_conv(self, session_key: str, conv_prefix: str) -> tuple[bool, str, str]:
+        """从本机 Antigravity 历史会话拉取报告并正式挂载到当前窗口上下文（支持紧接着下载文档/查看详情/归档）。"""
+        local_ls = self.registry.get_local_ls_backend()
+        conv_id = local_ls.resolve_conv_id(conv_prefix)
+        if not conv_id:
+            return False, f"❌ 未找到前缀为 `{conv_prefix}` 的排查会话。", ""
+        report = local_ls.read_conversation_report(conv_id)
+        if not report:
+            return False, f"⏳ 会话 `{conv_id[:8]}` 仍在排查中，暂未生成最终报告，请稍后再试或等待自动推送。", ""
+
+        archive_title = extract_archive_title(report, fallback=f"排查报告_{conv_id[:8]}")
+        detail_path = save_detail_report(
+            self.project_root,
+            title=archive_title,
+            trace_id=conv_id[:8],
+            full_markdown=report,
+        )
+        ep_match = ENDPOINT_RE.search(report[:2000])
+        inferred_ep = ep_match.group(0) if ep_match else ""
+        attached_req = IssueRequest(
+            endpoint=inferred_ep,
+            ssh_user=self.config.default_ssh_user,
+            ssh_password=self.config.default_ssh_password,
+            problem=archive_title,
+            requirement="跨窗口拉取历史会话报告",
+        )
+        self.sessions.record_completed(
+            session_key,
+            attached_req,
+            report,
+            last_conv_id=conv_id,
+            last_detail_path=str(detail_path),
+        )
+        self.sessions.set_pending_archive(
+            session_key,
+            title=archive_title,
+            markdown_content=report,
+            problem=archive_title,
+        )
+        self.pending_store.remove(conv_id)
+        return True, report, conv_id
 
     def _handle_control_command(self, session_key: str, raw_text: str) -> str | None:
         """处理运行时动态切换与手动拉取指令（无需重启机器人）。"""
@@ -338,40 +414,55 @@ class OpsBotService:
                 f"- 当前模型：`{self.registry.active_model or '默认'}`（重载前：`{prev_model or '默认'}`）"
             )
 
+        if cmd in {"/env", "/machines", "/envs"}:
+            return self.env_registry.format_registry_list(keyword=arg)
+
         if cmd in {"/exec", "/run"}:
             return self._stage_controlled_exec(session_key, arg)
 
         if cmd == "/resume":
             if not arg:
                 return self.sessions.format_recent_sessions()
-            _, msg = self.sessions.resume_session_into(session_key, arg)
+            target_id, chain_fmt = self._parse_id_and_chained_download(arg)
+            ok, msg = self.sessions.resume_session_into(session_key, target_id)
+            if not ok:
+                # 若该 ID 已被同群后续追问覆盖出最新槽位，自动回退到本机历史会话接管并挂载
+                fetched_ok, fetched_res, conv_id = self._attach_fetched_conv(session_key, target_id)
+                if not fetched_ok:
+                    return msg
+                ok = True
+                msg = (
+                    f"✅ 已从历史会话记录接管 **`{conv_id[:8]}`** 到当前窗口：\n"
+                    f"- **标题**：{extract_archive_title(fetched_res, fallback=conv_id[:8])}\n\n"
+                    f"现在可直接回复 **`下载文档`** / **`下载文档 md`** / **`查看详情`** / **`确认归档`**，或继续追问。"
+                )
+            if ok and chain_fmt:
+                return f"__CHAIN_DOWNLOAD__:{chain_fmt}"
             return msg
 
-        if cmd == "/fetch":
+        if cmd in {"/fetch", "/featch"}:
             if not arg:
                 pending_tasks = self.pending_store.list_all()
                 if not pending_tasks:
                     return "当前没有待恢复/进行中的排查任务。如需拉取历史会话，可发 `/fetch <会话ID前8位>`。"
                 if len(pending_tasks) == 1:
-                    arg = pending_tasks[0].conv_id[:8]
+                    target_id, chain_fmt = pending_tasks[0].conv_id[:8], ""
                 else:
                     lines = ["### 当前待恢复/进行中任务列表（复制对应 `/fetch` 指令即可拉取）", ""]
                     for idx, t in enumerate(pending_tasks, 1):
                         lines.append(f"{idx}. `/fetch {t.conv_id[:8]}` ｜ `{t.endpoint or '未知环境'}` ｜ {t.title[:50]}")
                     return "\n".join(lines)
-            local_ls = self.registry.get_local_ls_backend()
-            conv_id = local_ls.resolve_conv_id(arg)
-            if not conv_id:
-                return f"❌ 未找到前缀为 `{arg}` 的排查会话。"
-            report = local_ls.read_conversation_report(conv_id)
-            if not report:
-                return f"⏳ 会话 `{conv_id[:8]}` 仍在排查中，暂未生成最终报告，请稍后再试或等待自动推送。"
-            self.sessions.set_pending_archive(session_key, title=f"排查报告_{conv_id[:8]}", markdown_content=report)
-            self.pending_store.remove(conv_id)
+            else:
+                target_id, chain_fmt = self._parse_id_and_chained_download(arg)
+            fetched_ok, fetched_res, conv_id = self._attach_fetched_conv(session_key, target_id)
+            if not fetched_ok:
+                return fetched_res
+            if chain_fmt:
+                return f"__CHAIN_DOWNLOAD__:{chain_fmt}"
             return (
-                f"{report}\n\n"
+                f"{fetched_res}\n\n"
                 f"---\n"
-                f"> 已拉取会话 `{conv_id[:8]}` 的最终报告。如确认无误，回复 **确认归档** 可保存至 `线上问题处理记录` 目录。"
+                f"> ✅ 已拉取并绑定会话 `{conv_id[:8]}` 到当前窗口。现在可直接回复 **`下载文档`** / **`下载文档 md`** 获取离线文件，或回复 **`确认归档`** 入库。"
             )
 
         return None
@@ -576,19 +667,35 @@ class OpsBotService:
             await send_stream(running_reply, True)
             return
 
-        # 2. 处理动态切换 / 查询 / 拉取指令
+        # 2. 处理动态切换 / 查询 / 拉取指令（支持 `/resume <id> 下载文档 md` / `/fetch <id> 下载文档 md` 一步直达）
         ctrl_reply = self._handle_control_command(session_key, raw_text)
         if ctrl_reply is not None:
-            await send_stream(ctrl_reply, True)
-            return
+            if ctrl_reply.startswith("__CHAIN_DOWNLOAD__:"):
+                chained_fmt = ctrl_reply.split(":", 1)[1].strip().lower() or "docx"
+                action, payload = "download_doc", chained_fmt
+            else:
+                await send_stream(ctrl_reply, True)
+                return
+        else:
+            # 2.5 若附带了截图且纯文本中未写明 IP，先做一次快速本地离线 OCR 预提取（<1s，失败/多机时无缝交由多模态 AI 看图识别）
+            ocr_endpoints: list[str] = []
+            if image_paths and not ENDPOINT_RE.search(raw_text or ""):
+                try:
+                    ocr_res = await asyncio.to_thread(extract_env_from_images, image_paths)
+                    ocr_endpoints = ocr_res.all_endpoints
+                    if ocr_endpoints:
+                        logger.info("离线 OCR 从附带截图提取到候选地址: %s", ocr_endpoints)
+                except Exception as exc:
+                    logger.debug("离线 OCR 预提取跳过: %s", exc)
 
-        # 3. 解析触发条件 / 追问 / 归档确认 / 重置 / 按需下载离线文档 / 浏览已归档问题
-        action, payload = self.sessions.handle_incoming(
-            session_key,
-            raw_text,
-            image_paths=image_paths,
-            quoted_text=quoted_text,
-        )
+            # 3. 解析触发条件 / 追问 / 归档确认 / 重置 / 按需下载离线文档 / 浏览已归档问题
+            action, payload = self.sessions.handle_incoming(
+                session_key,
+                raw_text,
+                image_paths=image_paths,
+                quoted_text=quoted_text,
+                ocr_endpoints=ocr_endpoints,
+            )
 
         if action == "exec_confirmed" and isinstance(payload, PendingExec):
             await self._run_confirmed_exec(payload, send_stream=send_stream, operator=operator or session_key)
@@ -760,7 +867,14 @@ class OpsBotService:
                 logger.info("已持久化 Codex 原生会话 session_id=%s（支持无损 resume 续聊）", sid[:8])
 
             stage_timings: dict[str, float] = {}
-            if not current_req.followup_question and used_backend != "dry_run" and not current_req.preflight_snapshot:
+            if not current_req.endpoint and current_req.image_paths:
+                await send_stream(
+                    f"🖼️ 已检测到 {len(current_req.image_paths)} 张现场截图（环境 IP 待从截图识别），"
+                    f"已自动放行并交由后台 `{used_backend}` 看图提取目标服务器地址后开展只读排查..."
+                    f"\n> 运行中可发送 `/stop` 停止、`/hint <线索>` 不中断引导、`/steer <方向>` 立即转向。",
+                    False,
+                )
+            elif not current_req.followup_question and used_backend != "dry_run" and not current_req.preflight_snapshot and current_req.endpoint:
                 await send_stream(
                     f"🔍 正在并发执行首轮只读体检（资源/进程/版本/FATAL/最新日志，预计 3~6s）..."
                     f"\n> 运行中可发送 `/stop` 停止、`/hint <线索>` 不中断引导、`/steer <方向>` 立即转向。",
@@ -892,23 +1006,50 @@ class OpsBotService:
                 stage_timings=stage_timings,
                 report_chars=len(report),
             )
+            archive_title = extract_archive_title(report, fallback=title_seed)
+            real_identity = extract_real_machine_identity(
+                preflight_snapshot=current_req.preflight_snapshot,
+                report_text=report,
+                problem=current_req.problem,
+                title=archive_title,
+                endpoint=current_req.endpoint,
+                deploy_mode=current_req.deploy_mode,
+                modules=current_req.modules,
+            )
+            display_endpoint = (
+                real_identity.machine_key
+                if (is_jump_host_endpoint(current_req.endpoint) and real_identity.has_real_machine_info)
+                else (real_identity.machine_key if not current_req.endpoint else current_req.endpoint)
+            )
+            env_tag_line = format_env_tag_block(real_identity, title=archive_title)
+
             audit_section = format_audit_section(
                 audit_file,
                 trace_id=trace_id,
                 operator=operator or session_key,
-                endpoint=current_req.endpoint,
+                endpoint=display_endpoint,
                 backend=used_backend,
                 model=used_model,
                 duration_seconds=duration_s,
             )
-            full_report_with_audit = f"{report}\n\n{audit_section}"
-            archive_title = extract_archive_title(report, fallback=title_seed)
+            full_report_with_audit = (
+                f"{env_tag_line}\n\n{report}\n\n{audit_section}" if env_tag_line else f"{report}\n\n{audit_section}"
+            )
             detail_path = save_detail_report(
                 self.project_root,
                 title=archive_title,
                 trace_id=trace_id,
                 full_markdown=full_report_with_audit,
             )
+            if real_identity.has_real_machine_info:
+                self.env_registry.record_issue(
+                    real_identity,
+                    title=archive_title,
+                    problem=current_req.problem,
+                    modules=current_req.modules,
+                    report_path=str(detail_path),
+                    trace_id=trace_id,
+                )
 
             executed_cmds = [
                 redact_sensitive_command(e.command)
@@ -937,7 +1078,7 @@ class OpsBotService:
 
             brief_reply = format_wecom_brief_reply(
                 report=report,
-                endpoint=current_req.endpoint,
+                endpoint=display_endpoint,
                 modules=current_req.modules,
                 detail_path=detail_path,
                 audit_file=audit_file,
@@ -946,6 +1087,8 @@ class OpsBotService:
                 followup_round=current_req.followup_round,
                 conv_id=created_conv_id or current_req.previous_conv_id,
             )
+            if env_tag_line:
+                brief_reply = f"{env_tag_line}\n\n{brief_reply}"
 
             # 若 AI 报告中包含 ```ops-exec``` 受控命令建议，校验通过后自动挂载人工二次确认卡片
             suggested_cmds = extract_ops_exec_commands(report)

@@ -1,32 +1,73 @@
 {
   "modules": [
     {
-      "name": "alarm-engine",
+      "name": "xanole",
       "tags": [
         "实时告警",
         "告警规则",
         "告警延迟",
-        "双机切换"
+        "生效时间",
+        "双机切换",
+        "电量仪"
       ],
       "logs": [
-        "/opt/log/alarm-engine.log",
-        "/opt/log/alarm-engine-*.log.gz"
+        "/opt/log/xanole.log",
+        "/opt/log/xanole-*.log.gz"
       ],
-      "version_file": "/opt/app/alarm-engine/VERSION",
+      "version_file": "/opt/xbrother/xanole/VERSION",
       "debug_apis": [
-        "GET http://127.0.0.1:16880/debug/rules?name=<测点ID>"
+        "GET http://127.0.0.1:16880/debug/event_rules?name=<测点ID>",
+        "GET http://127.0.0.1:16880/debug/pprof/heap",
+        "`",
+        ":",
+        "1",
+        "6"
       ],
-      "biz_apis": [],
+      "biz_apis": [
+        "GET http://127.0.0.1:16880/xanole/v1/rules/v1/controllers/0/configs"
+      ],
       "upstream": [
-        "msg-broker"
+        "xbroker.v2",
+        "xe-mediator",
+        "xe_store",
+        "xflashdual",
+        "xhouse",
+        "xstrategy"
       ],
       "downstream": [
-        "alarm-store"
+        "xalarmgo",
+        "xbroker.v2",
+        "xe-mediator",
+        "xe_store",
+        "xflashdual",
+        "xhouse",
+        "xlog"
       ],
-      "notes": "示例模块配置；如使用组织内部预设，将 company_preset.json 放到项目根目录即可自动覆盖加载。"
+      "notes": "双机环境优先用 grep -a 'HA current status' /opt/log/xanole.log 确认 active 节点"
     },
     {
-      "name": "msg-broker",
+      "name": "xalarmgo",
+      "tags": [
+        "实时告警",
+        "历史告警",
+        "告警入库",
+        "告警推送"
+      ],
+      "logs": [
+        "/opt/log/xalarmgo.log",
+        "/opt/log/xalarmgo-*.log.gz"
+      ],
+      "version_file": "",
+      "debug_apis": [],
+      "biz_apis": [],
+      "upstream": [
+        "xanole"
+      ],
+      "downstream": [],
+      "notes": ""
+    },
+    {
+      "name": "xbroker.v2",
       "tags": [
         "实时值",
         "采集链路",
@@ -34,18 +75,557 @@
         "子系统中断"
       ],
       "logs": [
-        "/opt/log/msg-broker.log"
+        "/opt/log/xbroker.v2.log"
+      ],
+      "version_file": "",
+      "debug_apis": [
+        "`",
+        ":",
+        "1",
+        "6"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xsouth_xbt_mqtt",
+        "xsouth_ds",
+        "xanole",
+        "xe-mediator",
+        "xe_store",
+        "xflashdual",
+        "xhouse",
+        "xstrategy"
+      ],
+      "downstream": [
+        "xanole",
+        "xcmdb",
+        "xe-mediator",
+        "xflashdual",
+        "xhouse",
+        "xtwin"
+      ],
+      "notes": "端口: 主网关 `:6000`；兼容 API `:5999`；SOCKS5 `:7901`；录波 HTTP `:6950`；UnixSocket `/tmp/{xbroker,xnorth,xsouth}.sock` ｜ Debug: Debug/Healthz `:16000`；`/metrics` 挂 `:6000`"
+    },
+    {
+      "name": "xsouth_xbt_mqtt",
+      "tags": [
+        "实时值",
+        "采集插件",
+        "子系统中断",
+        "mqtt"
+      ],
+      "logs": [
+        "/opt/log/xpm2/xsouth_xbt_mqtt.xmg.d.0.stderr"
       ],
       "version_file": "",
       "debug_apis": [],
       "biz_apis": [],
+      "upstream": [],
+      "downstream": [
+        "xbroker.v2"
+      ],
+      "notes": ""
+    },
+    {
+      "name": "xenvoyproxy",
+      "tags": [
+        "502",
+        "BadGateway",
+        "页面报错",
+        "网关转发",
+        "蓄电池监控"
+      ],
+      "logs": [
+        "/opt/log/xenvoyproxy.log",
+        "/opt/log/grpc-json-transcoder.log"
+      ],
+      "version_file": "",
+      "debug_apis": [],
+      "biz_apis": [],
+      "upstream": [],
+      "downstream": [],
+      "notes": ""
+    },
+    {
+      "name": "xsisyphus",
+      "tags": [
+        "实时告警栏",
+        "小铃铛",
+        "告警位置",
+        "实时告警",
+        "活动告警",
+        "告警展示"
+      ],
+      "logs": [
+        "/opt/log/xsisyphus.log",
+        "/opt/log/xsisyphus-*.log.gz"
+      ],
+      "version_file": "/opt/xbrother/xsisyphus/VERSION",
+      "debug_apis": [],
+      "biz_apis": [],
       "upstream": [
-        "south-collector"
+        "xanole",
+        "xe_store",
+        "xtwin-builder"
+      ],
+      "downstream": [],
+      "notes": "实时告警栏与小铃铛展示服务，周期与 xe_store 对账，告警位置依赖 xtwin-builder / xtwin_mmkv"
+    },
+    {
+      "name": "xtwin",
+      "tags": [
+        "物模型",
+        "实例",
+        "数字孪生",
+        "空间关系"
+      ],
+      "logs": [
+        "/opt/log/xtwin.log",
+        "/opt/log/xtwin-*.log.gz"
+      ],
+      "version_file": "",
+      "debug_apis": [
+        "`",
+        ":",
+        "1",
+        "8"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xanole",
+        "xbroker.v2",
+        "xe_store",
+        "xflashdual",
+        "xhouse",
+        "xstrategy"
       ],
       "downstream": [
-        "alarm-engine"
+        "xtwin-builder",
+        "xauthority",
+        "xflashdual",
+        "xlog"
       ],
-      "notes": "示例消息总线模块。"
+      "notes": "端口: 主 h2c(gRPC+HTTP+WebDAV `/webdav/model`) `:8600`；HA `:8601` ｜ Debug: Debug/Metrics/Console `:18600`"
+    },
+    {
+      "name": "xtwin-builder",
+      "tags": [
+        "逻辑设备",
+        "空间视图",
+        "绑定关系",
+        "设备导入",
+        "CMDB",
+        "位置查询"
+      ],
+      "logs": [
+        "/opt/log/xtwin-builder.log",
+        "/opt/log/xtwin-builder-*.log.gz"
+      ],
+      "version_file": "",
+      "debug_apis": [
+        "`",
+        ":",
+        "1",
+        "8"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xtwin",
+        "xanole",
+        "xe_store",
+        "xhouse",
+        "xstrategy",
+        "xtwin-hub",
+        "xtwin-hub-studio"
+      ],
+      "downstream": [
+        "xsisyphus",
+        "xanole",
+        "xapigo",
+        "xauthority",
+        "xbroker.v2",
+        "xdcum",
+        "xe-mediator"
+      ],
+      "notes": "替代旧版 CMDB 服务，承接 6500/6502 设备与空间视图查询请求"
+    },
+    {
+      "name": "xe_store",
+      "tags": [
+        "历史告警",
+        "告警查询",
+        "活动告警",
+        "热告警",
+        "告警受理"
+      ],
+      "logs": [
+        "/opt/log/xe_store.log",
+        "/opt/log/xe_store.stderr.log"
+      ],
+      "version_file": "",
+      "debug_apis": [
+        "`",
+        ":",
+        "5",
+        "1"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xanole",
+        "xe-mediator",
+        "xtwin-builder",
+        "xtwin-insight",
+        "xtwin-mmkv"
+      ],
+      "downstream": [
+        "xsisyphus",
+        "nginx",
+        "xanole",
+        "xapigo",
+        "xauthority",
+        "xboardmanagement",
+        "xbroker.v2"
+      ],
+      "notes": "端口: 主 gRPC `:5160`（Envoy `35160`）；DR 容灾 HA gRPC `:4154` ｜ Debug: Debug HTTP `:5161`；pprof `0.0.0.0:15160`"
+    },
+    {
+      "name": "xhouse",
+      "tags": [
+        "历史数据",
+        "时序数据",
+        "历史曲线",
+        "补录",
+        "ClickHouse"
+      ],
+      "logs": [
+        "/opt/log/xhouse.log"
+      ],
+      "version_file": "/opt/xbrother/xhouse/VERSION",
+      "debug_apis": [
+        "`",
+        ":",
+        "1",
+        "9"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xanole",
+        "xbroker.v2",
+        "xe-mediator",
+        "xflashdual",
+        "xstrategy",
+        "xtwin-expr"
+      ],
+      "downstream": [
+        "xanole",
+        "xbroker.v2",
+        "xcmdb",
+        "xflashdual",
+        "xtwin",
+        "xtwin-builder"
+      ],
+      "notes": "端口: 主 h2c `:9700`（Envoy `39700`）；TSDB 兼容 `:5101`；HA `:4184` ｜ Debug: Debug/Healthz `:19700`"
+    },
+    {
+      "name": "xstrategy",
+      "tags": [
+        "联动策略",
+        "定时策略",
+        "事件联动",
+        "策略执行"
+      ],
+      "logs": [
+        "/opt/log/xstrategy.log"
+      ],
+      "version_file": "/opt/xbrother/xstrategy/VERSION",
+      "debug_apis": [
+        "`",
+        ":",
+        "6",
+        "0"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xe-mediator",
+        "xflashdual",
+        "xtwin-builder"
+      ],
+      "downstream": [
+        "xanole",
+        "xapigo",
+        "xbroker.v2",
+        "xcmdb",
+        "xe-mediator",
+        "xflashdual"
+      ],
+      "notes": "端口: 主 gRPC `:6003`；HA gRPC `:4161` ｜ Debug: Debug/Healthz `:6004`"
+    },
+    {
+      "name": "xtwin-expr",
+      "tags": [
+        "派生表达式",
+        "公式计算",
+        "虚拟测点",
+        "表达式"
+      ],
+      "logs": [
+        "/opt/log/xtwin-expr.log"
+      ],
+      "version_file": "/opt/xbrother/xtwin_expr/VERSION",
+      "debug_apis": [
+        "`",
+        ":",
+        "1",
+        "8"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xflashdual",
+        "xtwin-builder",
+        "xtwin-hub-studio",
+        "xtwin-insight"
+      ],
+      "downstream": [
+        "xanole",
+        "xflashdual",
+        "xhouse",
+        "xlog",
+        "xtwin",
+        "xtwin-insight"
+      ],
+      "notes": "端口: 主 h2c(gRPC+HTTP+WebDAV `/webdav/expr`) `:8630`；HA `:8631` ｜ Debug: Debug/Healthz `:18630`"
+    },
+    {
+      "name": "xtwin-hub",
+      "tags": [
+        "设备接入",
+        "采集器",
+        "物理设备",
+        "PnP模板",
+        "驱动",
+        "级联"
+      ],
+      "logs": [
+        "/opt/log/xtwin-hub.log"
+      ],
+      "version_file": "/opt/xbrother/xtwin_hub/VERSION",
+      "debug_apis": [
+        "`",
+        ":",
+        "1",
+        "8"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xanole",
+        "xboard",
+        "xbroker.v2",
+        "xe_store",
+        "xflashdual",
+        "xtwin-builder"
+      ],
+      "downstream": [
+        "xaccess.v2",
+        "xanole",
+        "xboard",
+        "xbroker.v2",
+        "xflashdual",
+        "xlog"
+      ],
+      "notes": "端口: 主 h2c(gRPC+HTTP+WebDAV `/webdav/pnp_template`) `:8610`；板卡兼容 `:6211`；内嵌 xDS `:8615`；HA `:8611` ｜ Debug: Debug/Healthz `127.0.0.1:18610`"
+    },
+    {
+      "name": "xtwin-hub-studio",
+      "tags": [
+        "协议文件",
+        "比对接口",
+        "中央库",
+        "离线包",
+        "报表模板"
+      ],
+      "logs": [
+        "/opt/log/xtwin-hub-studio.log"
+      ],
+      "version_file": "/opt/xbrother/xtwin_hub_studio/VERSION",
+      "debug_apis": [
+        "`",
+        ":",
+        "1",
+        "8"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xflashdual"
+      ],
+      "downstream": [
+        "xanole",
+        "xflashdual",
+        "xlog",
+        "xtwin",
+        "xtwin-builder",
+        "xtwin-expr"
+      ],
+      "notes": "端口: 主 h2c(gRPC+HTTP+`/webdav/*`) `:8850`；HA `:8851` ｜ Debug: Debug/Metrics `:18850`"
+    },
+    {
+      "name": "xtwin-insight",
+      "tags": [
+        "能效总览",
+        "能效计费",
+        "功率单位",
+        "资产条",
+        "ROS",
+        "容量规划",
+        "统一查询"
+      ],
+      "logs": [
+        "/opt/log/xtwin-insight.log"
+      ],
+      "version_file": "/opt/xbrother/xtwin_insight/VERSION",
+      "debug_apis": [
+        "`",
+        ":",
+        "1",
+        "8"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xanole",
+        "xhouse",
+        "xtwin-builder",
+        "xtwin-expr"
+      ],
+      "downstream": [
+        "lcdp",
+        "xanole",
+        "xapigo",
+        "xe_store",
+        "xflashdual",
+        "xhouse"
+      ],
+      "notes": "端口: 主 h2c(gRPC+HTTP+WS) `:8700`；内嵌 XDS `:8705`；HA `:8706` ｜ Debug: Debug/Metrics `:18700`"
+    },
+    {
+      "name": "xtwin-mmkv",
+      "tags": [
+        "MMKV",
+        "共享内存",
+        "水位线",
+        "游标",
+        "位置不一致"
+      ],
+      "logs": [
+        "/opt/log/xtwin-mmkv.log"
+      ],
+      "version_file": "/opt/xbrother/xtwin_mmkv/VERSION",
+      "debug_apis": [
+        "`",
+        ":",
+        "1",
+        "8"
+      ],
+      "biz_apis": [],
+      "upstream": [],
+      "downstream": [
+        "xanole",
+        "xe_store",
+        "xhouse",
+        "xtwin",
+        "xtwin-builder"
+      ],
+      "notes": "端口: 无业务端口（DaemonSet 伴生同步进程） ｜ Debug: Debug HTTP `0.0.0.0:18601`（无鉴权，含只读与写接口）"
+    },
+    {
+      "name": "xtwin-shadow",
+      "tags": [
+        "xnorth_5",
+        "R4同步",
+        "规则双向同步"
+      ],
+      "logs": [
+        "/opt/log/xtwin-shadow.log"
+      ],
+      "version_file": "/opt/xbrother/xtwin_shadow/VERSION",
+      "debug_apis": [
+        "宿",
+        "主",
+        " ",
+        "D"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xbroker.v2",
+        "xtwin-similarity"
+      ],
+      "downstream": [
+        "xanole",
+        "xtwin",
+        "xtwin-builder",
+        "xtwin-similarity"
+      ],
+      "notes": "端口: 无独立端口（宿主内存 gRPC `mem:/south_zero/<ID>/bridge`） ｜ Debug: 注册至宿主 `http.DefaultServeMux`：`/debug/xnorth/5`、`/debug/xnorth_5/<ns>`"
+    },
+    {
+      "name": "xtwin-similarity",
+      "tags": [
+        "相似性",
+        "中间模型",
+        "无模型聚类"
+      ],
+      "logs": [
+        "/opt/log/xtwin-similarity.log"
+      ],
+      "version_file": "/opt/xbrother/xtwin_similarity/VERSION",
+      "debug_apis": [
+        "`",
+        ":",
+        "1",
+        "8"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xtwin-shadow"
+      ],
+      "downstream": [
+        "xtwin",
+        "xtwin-shadow"
+      ],
+      "notes": "端口: HTTP（grpc-gateway + 内嵌前端）`0.0.0.0:18080`；无独立 gRPC 端口 ｜ Debug: 无独立 Debug/pprof 端口（复用 `:18080` 业务只读接口）"
+    },
+    {
+      "name": "xe-mediator",
+      "tags": [
+        "告警编排",
+        "告警受理",
+        "告警确认",
+        "告警分发",
+        "事件中介"
+      ],
+      "logs": [
+        "/opt/log/xe_mediator.log"
+      ],
+      "version_file": "/opt/xbrother/xe_mediator/VERSION",
+      "debug_apis": [
+        "`",
+        ":",
+        "1",
+        "6"
+      ],
+      "biz_apis": [],
+      "upstream": [
+        "xanole",
+        "xbroker.v2",
+        "xstrategy",
+        "xtwin-builder"
+      ],
+      "downstream": [
+        "slave_xe_store",
+        "xalarmgo",
+        "xanole",
+        "xbroker.v2",
+        "xcep",
+        "xe_cep"
+      ],
+      "notes": "端口: 主 gRPC `:6980`（配置 `http_addr:6981` 未启动）；HA gRPC `:4187` ｜ Debug: Debug/pprof `127.0.0.1:16980`（K8s `0.0.0.0:16980`，可选 `/metrics`）"
     }
   ]
 }

@@ -42,8 +42,8 @@ def parse_weknora_kb_url(kb_url: str) -> tuple[str, str]:
     """从 WeKnora 浏览器地址解析出 (base_url, kb_id)。
 
     示例：
-      http://10.0.0.15/platform/knowledge-bases/00000000-0000-0000-0000-000000000001
-      -> ("http://10.0.0.15", "00000000-0000-0000-0000-000000000001")
+      http://10.0.0.15/platform/knowledge-bases/ee340af4-f112-4e85-8f61-6841f542195d
+      -> ("http://10.0.0.15", "ee340af4-f112-4e85-8f61-6841f542195d")
     """
     raw = (kb_url or "").strip().rstrip("/")
     m = _KB_URL_RE.match(raw)
@@ -489,28 +489,39 @@ class WeKnoraKBManager(HistoryKBManager):
         return "\n".join(lines)
 
     def search(self, query: str, top_k: int = 3, min_score: float = 0.005) -> list[SearchHit]:
-        """优先调用 WeKnora 原生 hybrid-search 语义+全文检索，异常时降级为元数据检索。"""
+        """优先调用 WeKnora 原生 hybrid-search 语义+全文检索（含自适应高门槛降噪、过滤培训PPT、按标题去重），异常时降级为元数据检索。"""
         if not query.strip():
             return []
+        allow_training_docs = any(k in query for k in ("培训", "必知必会", "概念", "原理", "架构介绍", "PPT", "ppt"))
         try:
             chunks = self.client.hybrid_search(query_text=query.strip(), match_count=max(top_k * 4, 12))
             if chunks:
+                # 自适应分数门槛：兼容 rerank 0~1 分数（最高分>=0.5 时门槛 0.55）与 RRF 原始分数（如 0.018）
+                max_chunk_score = max((float(c.get("score") or 0.0) for c in chunks), default=0.0)
+                eff_min_score = max(min_score, 0.55) if max_chunk_score >= 0.5 else min_score
                 grouped: dict[str, dict[str, Any]] = {}
                 for chunk in chunks:
                     kid = str(chunk.get("knowledge_id") or "").strip()
                     if not kid:
                         continue
                     score = float(chunk.get("score") or 0.0)
-                    if score < min_score:
+                    if score < eff_min_score:
                         continue
                     text = str(chunk.get("content") or chunk.get("matched_content") or "").strip()
                     title = str(chunk.get("knowledge_title") or chunk.get("knowledge_filename") or kid).strip()
-                    for ext in (".md", ".docx", ".doc", ".txt", ".pdf"):
+                    fname = str(chunk.get("knowledge_filename") or f"{title}.md").strip()
+                    # 过滤非故障类培训课件噪声（如 .pptx / 必知必会培训），避免挤占 top_k 名额
+                    if not allow_training_docs:
+                        low_fn = fname.lower()
+                        if low_fn.endswith((".pptx", ".ppt")) or any(
+                            noise in title for noise in ("必知必会", "基础培训", "产品介绍", "入门培训")
+                        ):
+                            continue
+                    for ext in (".md", ".docx", ".doc", ".txt", ".pdf", ".pptx", ".ppt"):
                         if title.lower().endswith(ext):
                             title = title[: -len(ext)]
                             break
                     desc = str(chunk.get("knowledge_description") or "").strip()
-                    fname = str(chunk.get("knowledge_filename") or f"{title}.md").strip()
 
                     entry = grouped.get(kid)
                     if entry is None:
@@ -529,9 +540,16 @@ class WeKnoraKBManager(HistoryKBManager):
                             entry["snippets"].append(text)
 
                 hits: list[SearchHit] = []
-                for entry in sorted(grouped.values(), key=lambda x: x["score"], reverse=True)[:top_k]:
+                seen_titles: set[str] = set()
+                for entry in sorted(grouped.values(), key=lambda x: x["score"], reverse=True):
+                    # 按归一化标题去重，防止知识库内同名不同 ID 的重复文档占据多个席位
+                    norm_t = re.sub(r"[\s_\-()（）]+", "", entry["title"]).lower()
+                    if norm_t and norm_t in seen_titles:
+                        continue
+                    if norm_t:
+                        seen_titles.add(norm_t)
                     kid = entry["kid"]
-                    excerpt = "\n...\n".join(entry["snippets"])[:500]
+                    excerpt = "\n...\n".join(entry["snippets"])[:420]
                     cached_doc = self._doc_by_id.get(kid)
                     if cached_doc is not None:
                         doc = KnowledgeDoc(
@@ -552,9 +570,13 @@ class WeKnoraKBManager(HistoryKBManager):
                             modules=mods,
                             remote_id=kid,
                         )
-                    hits.append(SearchHit(doc=doc, score=entry["score"], excerpt=excerpt or entry["desc"][:400]))
+                    hits.append(SearchHit(doc=doc, score=entry["score"], excerpt=excerpt or entry["desc"][:360]))
+                    if len(hits) >= top_k:
+                        break
                 if hits:
                     return hits
+                # hybrid-search 正常返回但全部低于高相关阈值 -> 宁缺毋滥，不硬塞弱相关旧文
+                return []
         except Exception as exc:
             logger.warning("WeKnora hybrid-search 调用失败，降级为本地元数据匹配: %s", exc)
 

@@ -9,7 +9,7 @@
   1. 优先确认 `master` / `slave` 哪台是 `active`，避免只看了 `standby` 节点。
   2. 检查 `xanole` 内存规则配置与数据库/下发时间是否一致。
 - **常用只读命令**：
-  - `cat /opt/app/xanole/VERSION`
+  - `cat /opt/xbrother/xanole/VERSION`
   - `grep -a 'HA current status' /opt/log/xanole.log | tail -n 30`
   - `grep -a '<测点ID>' /opt/log/xanole.log | tail -n 50`
   - `grep -a '<测点ID>' /opt/log/xalarmgo.log | tail -n 50`
@@ -20,6 +20,11 @@
   - `curl -s 'http://127.0.0.1:16880/debug/event_rules?name=0_6532' | head -c 4000`
   - `grep -aE '15:23:3|15:23:4|15:23:5|15:24:0|15:24:1|15:24:2' /opt/log/xanole.log | head -n 100`
   - `grep -aE '15:23:|15:24:|15:25:' /opt/log/xalarmgo.log | head -n 100`
+  - `curl -s 'http://127.0.0.1:16880/debug/state?name=<测点ID>'`
+  - `curl -s 'http://127.0.0.1:16880/debug/cache?name=<测点ID>'`
+  - `curl -s 'http://127.0.0.1:5161/alarm/get?guid=db47f170-eaf2-4af3-a9bb-e7428bb8adaf__15'`
+  - `cat /opt/xbrother/xbroker.v2/VERSION`
+  - `grep -aF '<测点ID>' /opt/log/xanole.log`
 
 ## 场景：实时值不更新 / 采集链路中断（xsouth / xbroker.v2 / xpm2）
 - **关键词**：`实时值`, `不更新`, `中断`, `采集`, `xsouth`, `xsouth_xbt_mqtt`, `xsouth_ds`, `xbroker`, `xbroker.v2`, `xpm2`, `测点`
@@ -33,10 +38,15 @@
   - `tail -n 100 /opt/log/xpm2/xsouth_xbt_mqtt.xmg.d.0.stderr`
   - `ss -tlnp`
   - `grep -aE 'B07DCIM|B07dianli' /opt/log/*.log 2>/dev/null | tail -n 50`
-  - `ls -la /opt/app/ | grep -iE 'north|dual|ha|broker|house|gateway'`
+  - `ls -la /opt/xbrother/ | grep -iE 'north|dual|ha|broker|house|gateway'`
   - `grep -aE '15:5[0-9]:|15:4[0-9]:|15:3[0-9]:' /opt/log/mariaha.log | tail -n 100`
   - `ls -la /opt/log/ | grep -iE 'dual|ha|keepalived|north|switch|sync|mysql|maria|rclone'`
   - `grep -aE '15:5[2345]:' /opt/log/xnorth.log | head -n 100`
+  - `grep -aEi 'export|xstrategy|QueryItems' /opt/log/xapigo.log | tail -n 60`
+  - `grep -rnE 'access_log|error_log' /opt/xbrother/nginx/bin/conf/ 2>/dev/null | head -n 30`
+  - `grep -aEi 'export|842a5853' /opt/log/xstrategy.log | tail -n 40`
+  - `grep -aE '<日期>:(01:5|02:0|02:1|02:2|02:3|16:4|16:5|17:0)' /opt/log/xapigo.log | grep -v 'BatchGetElements' | head -n 60`
+  - `grep -aE '<日期>:(2[0-9]|3[0-9]|4[0-9]):' /opt/log/xapigo.log | grep -v 'BatchGetElements' | tail -n 50`
 
 ## 场景：页面 502 Bad Gateway / 网关代理异常（nginx / xenvoyproxy / grpc）
 - **关键词**：`502`, `badgateway`, `bad gateway`, `nginx`, `xenvoyproxy`, `grpc`, `页面`, `报错`, `蓄电池`, `网关`, `接口`

@@ -17,7 +17,7 @@ MYSQL_PASS_RE = re.compile(r"(-p\s*)(?:'[^']*'|\"[^\"]*\"|\S+)")
 
 # 只提炼对后续排查真正有复用价值的只读命令（过滤掉纯 ls / pwd / date 等过于基础的命令）
 VALUABLE_CMD_RE = re.compile(
-    r"(/opt/log/|/opt/app/|127\.0\.0\.1:\d+|/debug/|HA current status|systemctl status|docker logs|xanole|xalarmgo|xbroker|xsouth|xenvoyproxy|grpc-json)",
+    r"(/opt/log/|/opt/xbrother/|127\.0\.0\.1:\d+|/debug/|HA current status|systemctl status|docker logs|xanole|xalarmgo|xbroker|xsouth|xenvoyproxy|grpc-json)",
     re.IGNORECASE,
 )
 

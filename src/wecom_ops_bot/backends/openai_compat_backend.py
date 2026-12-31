@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -20,9 +21,13 @@ from wecom_ops_bot.backends.base import (
     build_troubleshoot_prompt,
     format_preflight_summary,
 )
+from wecom_ops_bot.budget import OptimizationFlags, TaskBudget
 from wecom_ops_bot.config import AppConfig
+from wecom_ops_bot.cost_ledger import JsonlCostLedgerStore, load_model_pricing
 from wecom_ops_bot.readonly_ssh import NodeTarget, ReadOnlyCommandError, ReadOnlySSHClient
+from wecom_ops_bot.redactor import redact_sensitive_text
 from wecom_ops_bot.session_manager import IssueRequest
+from wecom_ops_bot.telemetry import TailSampler, TraceExporter
 
 READONLY_SSH_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
